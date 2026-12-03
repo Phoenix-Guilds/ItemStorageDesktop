@@ -109,10 +109,18 @@ pub async fn run_admin_loop<R: Runtime>(handle: tauri::AppHandle<R>, db_path: &P
         }
 
         if !pending_updates.is_empty() {
+            let mut updated_characters: Vec<String> = pending_updates.keys().cloned().collect();
+            updated_characters.sort();
             match perform_admin_sync(&handle, &mut cfg_loop, db_path, &mut pending_updates).await {
                 Ok(_) => {
                     cloud_status.record_success(&handle);
-                    log_to_window(&handle, "[OK] Данные успешно обработаны.".to_string())
+                    log_to_window(
+                        &handle,
+                        format!(
+                            "[SUCCESS] Данные обновлены для персонажей: {}.",
+                            updated_characters.join(", ")
+                        ),
+                    )
                 }
                 Err(e) => {
                     cloud_status.record_failure(&handle, e.as_ref());

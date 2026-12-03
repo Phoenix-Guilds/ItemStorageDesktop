@@ -151,18 +151,24 @@ pub fn get_gh_headers(token: &str) -> HeaderMap {
     headers
 }
 
-pub async fn validate_token(token: &str) -> bool {
+pub async fn validate_token(
+    token: &str,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let client = github_client();
 
-    let resp = client
+    let response = client
         .get("https://api.github.com/user")
         .headers(get_gh_headers(token))
         .send()
-        .await;
+        .await?;
 
-    match resp {
-        Ok(r) => r.status().is_success(),
-        Err(_) => false,
+    let status = response.status();
+    if status.is_success() {
+        Ok(true)
+    } else if status == reqwest::StatusCode::UNAUTHORIZED {
+        Ok(false)
+    } else {
+        Err(format!("GitHub вернул статус {} при проверке токена", status).into())
     }
 }
 

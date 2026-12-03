@@ -5,7 +5,6 @@ use std::path::Path;
 pub struct AppConfig {
     pub game_path: String,
     pub github_token: String,
-    pub force_user_mode: bool,
 
     // Кэш последнего обработанного персонажа
     pub last_char_name: String,
@@ -56,7 +55,6 @@ impl Default for AppConfig {
         Self {
             game_path: "".into(),
             github_token: "".into(),
-            force_user_mode: false,
             last_char_name: String::from(""),
             last_char_logout: String::from(""),
             first_run_sync_done: false,
@@ -72,15 +70,28 @@ pub fn is_valid_wow_path(path: &str) -> bool {
     p.join("WTF").exists()
 }
 
-pub fn is_admin_mode(game_path: &str) -> bool {
-    Path::new(game_path)
-        .join(r"Interface\AddOns\CharacterStatusLogger")
-        .exists()
+pub fn is_admin_mode(config: &AppConfig) -> bool {
+    !config.github_token.trim().is_empty()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::AppConfig;
+    use super::{is_admin_mode, AppConfig};
+
+    #[test]
+    fn admin_mode_requires_a_saved_github_token() {
+        assert!(!is_admin_mode(&AppConfig::default()));
+    }
+
+    #[test]
+    fn saved_github_token_enables_admin_mode_without_addon_detection() {
+        let config = AppConfig {
+            github_token: "saved-token".into(),
+            ..AppConfig::default()
+        };
+
+        assert!(is_admin_mode(&config));
+    }
 
     #[test]
     fn close_to_tray_defaults_to_enabled_for_existing_configs() {

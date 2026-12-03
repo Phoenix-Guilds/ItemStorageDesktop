@@ -261,8 +261,121 @@
       }
 
       .logs-view-heading {
+        display: flex;
+        flex-direction: column;
         flex-shrink: 0;
+        gap: 10px;
         padding-bottom: 12px;
+      }
+
+      .logs-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .logs-toolbar button {
+        display: inline-flex;
+        min-height: 32px;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        padding: 6px 10px;
+        color: #dce2e5;
+        font-size: 12px;
+        background: #252a2e;
+        border: 1px solid #42494e;
+        border-radius: 6px;
+        box-shadow: none;
+      }
+
+      .logs-toolbar button:hover {
+        color: #a9ffd0;
+        background: #20332d;
+      }
+
+      .logs-toolbar #logs-filter-open {
+        margin-left: auto;
+      }
+
+      .logs-detailed-toggle {
+        display: inline-flex;
+        min-height: 32px;
+        align-items: center;
+        gap: 7px;
+        color: #dce2e5;
+        font-size: 12px;
+        cursor: pointer;
+      }
+
+      .logs-detailed-toggle input {
+        width: 15px;
+        height: 15px;
+        margin: 0;
+        accent-color: #a9ffd0;
+      }
+
+      .logs-action-status,
+      .logs-summary {
+        color: #899399;
+        font-size: 11px;
+      }
+
+      .logs-summary {
+        flex: 0 0 180px;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+
+      .logs-filter-dialog {
+        box-sizing: border-box;
+        width: min(420px, 100%);
+      }
+
+      .logs-filter-dialog label {
+        color: #c8cdd1;
+        font-size: 12px;
+      }
+
+      .logs-filter-dialog input[type="datetime-local"] {
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 36px;
+        padding: 7px 9px;
+        color: #e4e8eb;
+        color-scheme: dark;
+        background: #15181a;
+        border: 1px solid #42494e;
+        border-radius: 6px;
+      }
+
+      .logs-filter-fields {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 10px;
+      }
+
+      .logs-filter-field {
+        display: grid;
+        gap: 5px;
+      }
+
+      .logs-filter-error {
+        min-height: 16px;
+        color: #ff8a80;
+        font-size: 12px;
+      }
+
+      .logs-filter-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+
+      .logs-filter-actions button {
+        min-height: 34px;
+        padding: 7px 12px;
       }
 
       .sidebar-footer {
@@ -622,6 +735,35 @@
                     <input id="chat-sound-volume" type="range" min="0" max="100" value="70" />
                     <button type="button" id="chat-sound-preview">Прослушать</button>
                   </fieldset>
+                  <fieldset class="chat-sound-settings">
+                    <legend>Вход пользователя</legend>
+                    <label for="chat-enter-sound-type">Звук входа</label>
+                    <select id="chat-enter-sound-type">
+                      <option value="Default">По умолчанию</option>
+                      <option value="ICQ">ICQ</option>
+                      <option value="Custom">Свой звук</option>
+                    </select>
+                    <label class="chat-sound-file-label" for="chat-enter-sound-file" hidden>Выбрать MP3</label>
+                    <input id="chat-enter-sound-file" type="file" accept=".mp3,audio/mpeg" hidden />
+                    <span id="chat-enter-sound-file-name" class="chat-sound-file-name" hidden>Файл не выбран</span>
+                    <label for="chat-enter-sound-volume">Громкость <span id="chat-enter-sound-volume-value">70%</span></label>
+                    <input id="chat-enter-sound-volume" type="range" min="0" max="100" value="70" />
+                    <button type="button" id="chat-enter-sound-preview">Прослушать</button>
+                  </fieldset>
+                  <fieldset class="chat-sound-settings">
+                    <legend>Выход пользователя</legend>
+                    <label for="chat-leave-sound-type">Звук выхода</label>
+                    <select id="chat-leave-sound-type">
+                      <option value="Default">По умолчанию</option>
+                      <option value="Custom">Свой звук</option>
+                    </select>
+                    <label class="chat-sound-file-label" for="chat-leave-sound-file" hidden>Выбрать MP3</label>
+                    <input id="chat-leave-sound-file" type="file" accept=".mp3,audio/mpeg" hidden />
+                    <span id="chat-leave-sound-file-name" class="chat-sound-file-name" hidden>Файл не выбран</span>
+                    <label for="chat-leave-sound-volume">Громкость <span id="chat-leave-sound-volume-value">70%</span></label>
+                    <input id="chat-leave-sound-volume" type="range" min="0" max="100" value="70" />
+                    <button type="button" id="chat-leave-sound-preview">Прослушать</button>
+                  </fieldset>
                   <button type="button" data-mute="0">Включить звук</button>
                   <button type="button" data-mute="5">Без звука на 5 минут</button>
                   <button type="button" data-mute="15">Без звука на 15 минут</button>
@@ -633,6 +775,13 @@
               </details>
               <span class="chat-connection-status" id="chat-connection-status">Подключение...</span>
             </div>
+          </div>
+          <div class="chat-rooms-bar" id="chat-rooms-bar" hidden>
+            <div class="chat-room-tabs" id="chat-room-tabs" role="tablist" aria-label="Комнаты чата"></div>
+            <button class="chat-rooms-open" id="chat-rooms-open" type="button" aria-haspopup="dialog">
+              <i class="fa-solid fa-layer-group" aria-hidden="true"></i>
+              <span>Комнаты</span>
+            </button>
           </div>
           <div class="chat-content-layout" id="chat-content-layout">
             <div class="chat-main-column">
@@ -654,7 +803,18 @@
                   <input id="chat-personal-password" type="password" autocomplete="current-password" required />
                   <p class="chat-auth-hint">Если аккаунта с таким логином еще нет, он будет создан автоматически.</p>
                   <button class="chat-primary-button" type="submit" id="chat-personal-submit">Войти</button>
+                  <button class="chat-link-button" type="button" id="chat-forgot-password">Забыли пароль?</button>
                   <button class="chat-secondary-button" type="button" id="chat-back-to-room">Назад</button>
+                </form>
+                <form id="chat-password-reset-form" hidden>
+                  <label for="chat-reset-nickname">Личный логин</label>
+                  <input id="chat-reset-nickname" autocomplete="username" maxlength="40" required />
+                  <label for="chat-reset-code">Одноразовый код</label>
+                  <input id="chat-reset-code" autocomplete="one-time-code" maxlength="12" required />
+                  <label for="chat-reset-new-password">Новый пароль</label>
+                  <input id="chat-reset-new-password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required />
+                  <button class="chat-primary-button" type="submit">Обновить пароль</button>
+                  <button class="chat-secondary-button" type="button" id="chat-reset-back">Назад ко входу</button>
                 </form>
                 <div class="chat-auth-error" id="chat-auth-error" role="alert" aria-live="polite"></div>
               </div>
@@ -699,6 +859,26 @@
         <section class="view-panel" id="logs-view" aria-labelledby="logs-heading">
           <div class="logs-view-heading">
             <h1 id="logs-heading">События и синхронизация</h1>
+            <div class="logs-toolbar" aria-label="Управление журналом событий">
+              <label class="logs-detailed-toggle" for="logs-detailed-toggle">
+                <input id="logs-detailed-toggle" type="checkbox" />
+                <span>Подробные логи</span>
+              </label>
+              <span class="logs-summary" id="logs-summary" aria-live="polite"></span>
+              <button id="logs-filter-open" type="button" title="Фильтр по дате и времени">
+                <i class="fa-solid fa-filter" aria-hidden="true"></i>
+                <span>Фильтры</span>
+              </button>
+              <button id="logs-copy" type="button" title="Копировать все подробные логи за выбранный период">
+                <i class="fa-regular fa-copy" aria-hidden="true"></i>
+                <span>Копировать</span>
+              </button>
+              <button id="logs-save" type="button" title="Сохранить все подробные логи за выбранный период в TXT">
+                <i class="fa-regular fa-floppy-disk" aria-hidden="true"></i>
+                <span>Сохранить .txt</span>
+              </button>
+              <span class="logs-action-status" id="logs-action-status" aria-live="polite"></span>
+            </div>
           </div>
           <div class="logs-scroll-area">
             <div id="logs" role="log" aria-live="polite">Инициализация...</div>
@@ -708,6 +888,39 @@
           </div>
         </section>
       </main>
+    </div>
+
+    <div class="chat-profile-modal" id="logs-filter-modal" hidden>
+      <section class="chat-profile-dialog logs-filter-dialog" role="dialog" aria-modal="true" aria-labelledby="logs-filter-title">
+        <h2 id="logs-filter-title">Фильтр логов по времени</h2>
+        <div class="logs-filter-fields">
+          <div class="logs-filter-field">
+            <label for="logs-filter-start">С даты и времени</label>
+            <input id="logs-filter-start" type="datetime-local" />
+          </div>
+          <div class="logs-filter-field">
+            <label for="logs-filter-end">По дату и время</label>
+            <input id="logs-filter-end" type="datetime-local" />
+          </div>
+        </div>
+        <div class="logs-filter-error" id="logs-filter-error" role="alert" aria-live="polite"></div>
+        <div class="logs-filter-actions">
+          <button class="chat-secondary-button" id="logs-filter-reset" type="button">Сброс</button>
+          <button class="chat-primary-button" id="logs-filter-apply" type="button">Применить</button>
+        </div>
+      </section>
+    </div>
+
+    <div class="chat-profile-modal" id="chat-rooms-modal" hidden>
+      <section class="chat-profile-dialog chat-rooms-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-rooms-title">
+        <div class="chat-rooms-heading">
+          <h2 id="chat-rooms-title">Комнаты</h2>
+          <button type="button" class="chat-users-close" id="chat-rooms-close" aria-label="Закрыть список комнат">
+            <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+          </button>
+        </div>
+        <div class="chat-rooms-list" id="chat-rooms-list"></div>
+      </section>
     </div>
 
     <div class="chat-profile-modal" id="chat-confirm-modal" hidden>
@@ -739,8 +952,21 @@
             </label>
             <button type="button" class="chat-secondary-button" id="chat-about-open"><i class="fa-regular fa-user" aria-hidden="true"></i> Обо мне</button>
             <button type="button" class="chat-secondary-button" id="chat-change-avatar">Изменить аватар</button>
+            <section id="chat-admin-reset-settings" hidden>
+              <button type="button" class="chat-secondary-button" id="chat-open-admin-reset">Выдать код восстановления</button>
+              <form id="chat-admin-reset-form" class="chat-admin-reset-form" hidden>
+                <label for="chat-admin-reset-nickname">Логин пользователя</label>
+                <input id="chat-admin-reset-nickname" autocomplete="username" maxlength="40" required />
+                <label for="chat-admin-reset-secret">Секрет администратора</label>
+                <input id="chat-admin-reset-secret" type="password" autocomplete="current-password" required />
+                <button class="chat-primary-button" type="submit">Создать код</button>
+                <output class="chat-auth-hint" id="chat-admin-reset-result" aria-live="polite"></output>
+                <p class="chat-auth-error" id="chat-admin-reset-error" role="alert" aria-live="polite"></p>
+                <button type="button" class="chat-secondary-button" id="chat-admin-reset-cancel">Отмена</button>
+              </form>
+            </section>
             <button type="button" class="chat-secondary-button" id="chat-delete-account" disabled title="Временно отключено">Удалить аккаунт</button>
-            <button type="button" class="chat-secondary-button" id="chat-logout">Выйти</button>
+            <button type="button" class="chat-secondary-button" id="chat-logout">Выйти из чата</button>
           </section>
           <section class="chat-profile-page chat-about-page" aria-labelledby="chat-about-title">
             <div class="chat-user-profile-heading chat-about-heading">
@@ -791,6 +1017,28 @@
           <button type="button" class="chat-primary-button" id="chat-avatar-save">Сохранить</button>
         </div>
       </section>
+    </div>
+
+    <div class="chat-image-viewer" id="chat-image-viewer" role="dialog" aria-modal="true" aria-label="Просмотр изображения" hidden>
+      <div class="chat-image-viewer-stage" id="chat-image-viewer-stage">
+        <img id="chat-image-viewer-image" alt="Полноразмерное изображение" />
+      </div>
+      <button class="chat-image-viewer-close" id="chat-image-viewer-close" type="button" title="Закрыть" aria-label="Закрыть изображение">
+        <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+      </button>
+      <div class="chat-image-viewer-controls" aria-label="Масштаб изображения">
+        <button id="chat-image-viewer-zoom-out" type="button" title="Уменьшить" aria-label="Уменьшить">
+          <i class="fa-solid fa-magnifying-glass-minus" aria-hidden="true"></i>
+        </button>
+        <button id="chat-image-viewer-fit" type="button" title="Подогнать по экрану" aria-label="Подогнать по экрану">
+          <i class="fa-solid fa-expand" aria-hidden="true"></i>
+        </button>
+        <button id="chat-image-viewer-original" type="button" title="Исходный размер 1:1" aria-label="Исходный размер 1 к 1">1:1</button>
+        <span id="chat-image-viewer-scale" aria-live="polite">100%</span>
+        <button id="chat-image-viewer-zoom-in" type="button" title="Увеличить" aria-label="Увеличить">
+          <i class="fa-solid fa-magnifying-glass-plus" aria-hidden="true"></i>
+        </button>
+      </div>
     </div>
 
     <div id="settings-modal" class="modal-backdrop">
@@ -851,6 +1099,14 @@
       const { invoke } = window.__TAURI__.core;
 
       const logsDiv = document.getElementById("logs");
+      const logsDetailedToggle = document.getElementById("logs-detailed-toggle");
+      const logsFilterModal = document.getElementById("logs-filter-modal");
+      const logsFilterStart = document.getElementById("logs-filter-start");
+      const logsFilterEnd = document.getElementById("logs-filter-end");
+      const logsFilterError = document.getElementById("logs-filter-error");
+      const logsSummary = document.getElementById("logs-summary");
+      const logsActionStatus = document.getElementById("logs-action-status");
+      const logEntries = [];
       const navButtons = document.querySelectorAll(".nav-link[data-view]");
       const viewPanels = document.querySelectorAll(".view-panel");
       const settingsModal = document.getElementById("settings-modal");
@@ -859,6 +1115,207 @@
       const autostartCheckbox = document.getElementById("autostart-enabled");
       const logsScrollButton = document.getElementById("logs-scroll-bottom");
       let logsScrollButtonVisible = false;
+      let logDateFilter = null;
+      let appVersionForExport = "unknown";
+
+      function parseLogTimestamp(message) {
+        const match = message.match(/^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]/);
+        const timestamp = match ? new Date(match[1].replace(" ", "T")) : new Date();
+        return Number.isNaN(timestamp.getTime()) ? Date.now() : timestamp.getTime();
+      }
+
+      function isImportantLog(message) {
+        return message.includes("[SUCCESS]")
+          || message.includes("[UPDATE_LINK]")
+          || message.includes("[ERROR]")
+          || message.includes("[CRITICAL]")
+          || message.includes("[FATAL]")
+          || message.includes("[NEED_SETUP]")
+          || message.includes("[NEED_SETUP_TOKEN]")
+          || message.includes("[NET][WARN]")
+          || message.includes("[NET][ERROR]")
+          || message.includes("[SYNC] Сверка базы данных с облаком...")
+          || message.includes("[OK] Файлы идентичны.")
+          || message.includes("[INFO] Запущена АДМИНСКАЯ сессия")
+          || message.includes("[INFO] Запущена ПОЛЬЗОВАТЕЛЬСКАЯ сессия")
+          || message.includes("[OK] Система запущена. Мониторинг...")
+          || message.includes("недоступен после 10 попыток")
+          || message.includes("GitHub Token больше не действителен");
+      }
+
+      function createLogLine(message) {
+        const updateMarker = "[UPDATE_LINK] ";
+        const updateMarkerIndex = message.indexOf(updateMarker);
+        const isUpdateNotification = updateMarkerIndex >= 0;
+        const line = document.createElement("div");
+
+        if (isUpdateNotification) {
+          const updatePayload = message.slice(updateMarkerIndex + updateMarker.length);
+          const separatorIndex = updatePayload.lastIndexOf("|");
+          const messageText = updatePayload.slice(0, separatorIndex);
+          const releaseUrl = updatePayload.slice(separatorIndex + 1).trim();
+          const timestamp = message.slice(0, updateMarkerIndex).trim();
+          try {
+            const parsedUrl = new URL(releaseUrl);
+            if (separatorIndex > 0
+              && parsedUrl.protocol === "https:"
+              && parsedUrl.hostname === "github.com"
+              && parsedUrl.pathname.startsWith("/Phoenix-Guilds/")) {
+              const link = document.createElement("a");
+              link.href = parsedUrl.href;
+              link.target = "_blank";
+              link.rel = "noreferrer";
+              link.textContent = "Открыть последний релиз";
+              line.append(document.createTextNode(`${timestamp} ${messageText} `), link);
+            } else {
+              line.textContent = `${timestamp} ${updatePayload}`;
+            }
+          } catch {
+            line.textContent = `${timestamp} ${updatePayload}`;
+          }
+          line.className = "log-update";
+        } else {
+          line.textContent = message;
+        }
+
+        if (!isUpdateNotification && (message.includes("[SUCCESS]") || message.includes("[OK]"))) {
+          line.className = "log-success";
+        } else if (!isUpdateNotification && (message.includes("[ERROR]") || message.includes("[WARN]") || message.includes("[!]"))) {
+          line.className = "log-error";
+        } else if (!isUpdateNotification && (message.includes("[INFO]") || message.includes("[SYNC]"))) {
+          line.className = "log-info";
+        } else if (!isUpdateNotification && message.includes("[UPDATE]")) {
+          line.className = "log-update";
+        }
+        return line;
+      }
+
+      function matchesLogDateFilter(entry) {
+        if (!logDateFilter) return true;
+        return (logDateFilter.start === null || entry.timestamp >= logDateFilter.start)
+          && (logDateFilter.end === null || entry.timestamp <= logDateFilter.end);
+      }
+
+      function getDateFilteredLogEntries() {
+        return logEntries.filter(matchesLogDateFilter);
+      }
+
+      function shouldDisplayLog(entry) {
+        return matchesLogDateFilter(entry)
+          && (logsDetailedToggle.checked || isImportantLog(entry.message));
+      }
+
+      function updateLogsSummary() {
+        const inPeriod = getDateFilteredLogEntries();
+        const visibleCount = logsDetailedToggle.checked
+          ? inPeriod.length
+          : inPeriod.filter((entry) => isImportantLog(entry.message)).length;
+        logsSummary.textContent = `Строк: ${visibleCount} из ${inPeriod.length}`;
+      }
+
+      function renderLogs() {
+        const wasNearBottom = logsDiv.scrollHeight - logsDiv.scrollTop - logsDiv.clientHeight < 40;
+        const fragment = document.createDocumentFragment();
+        for (const entry of logEntries) {
+          if (shouldDisplayLog(entry)) fragment.appendChild(entry.element);
+        }
+        logsDiv.replaceChildren(fragment);
+        updateLogsSummary();
+        if (wasNearBottom) logsDiv.scrollTop = logsDiv.scrollHeight;
+        updateLogsScrollButton();
+      }
+
+      function appendLog(message) {
+        const wasNearBottom = logsDiv.scrollHeight - logsDiv.scrollTop - logsDiv.clientHeight < 40;
+        const entry = {
+          message,
+          timestamp: parseLogTimestamp(message),
+          element: createLogLine(message),
+        };
+        logEntries.push(entry);
+        if (logEntries.length === 1) logsDiv.replaceChildren();
+        if (shouldDisplayLog(entry)) logsDiv.appendChild(entry.element);
+        if (wasNearBottom) logsDiv.scrollTop = logsDiv.scrollHeight;
+        updateLogsSummary();
+        updateLogsScrollButton();
+      }
+
+      function formatDateTimeInput(timestamp) {
+        const date = new Date(timestamp);
+        const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+        return localDate.toISOString().slice(0, 16);
+      }
+
+      function setLogsActionStatus(message) {
+        logsActionStatus.textContent = message;
+        window.setTimeout(() => {
+          if (logsActionStatus.textContent === message) logsActionStatus.textContent = "";
+        }, 4000);
+      }
+
+      async function copyLogs() {
+        const entries = getDateFilteredLogEntries();
+        if (!entries.length) {
+          setLogsActionStatus("За выбранный период логов нет");
+          return;
+        }
+        const contents = entries.map((entry) => entry.message).join("\n");
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(contents);
+          } else {
+            const temporaryInput = document.createElement("textarea");
+            temporaryInput.value = contents;
+            temporaryInput.style.position = "fixed";
+            temporaryInput.style.opacity = "0";
+            document.body.appendChild(temporaryInput);
+            temporaryInput.select();
+            const copied = document.execCommand("copy");
+            temporaryInput.remove();
+            if (!copied) throw new Error("Буфер обмена недоступен");
+          }
+          setLogsActionStatus(`Скопировано строк: ${entries.length}`);
+        } catch (error) {
+          console.error("Не удалось скопировать логи:", error);
+          setLogsActionStatus("Не удалось скопировать логи");
+        }
+      }
+
+      function formatFilenameTimestamp(timestamp) {
+        const date = new Date(timestamp);
+        const pad = (value) => String(value).padStart(2, "0");
+        return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}_${pad(date.getHours())}-${pad(date.getMinutes())}-${pad(date.getSeconds())}`;
+      }
+
+      async function saveLogs() {
+        const entries = getDateFilteredLogEntries();
+        if (!entries.length) {
+          setLogsActionStatus("За выбранный период логов нет");
+          return;
+        }
+
+        const firstTimestamp = Math.min(...entries.map((entry) => entry.timestamp));
+        const lastTimestamp = Math.max(...entries.map((entry) => entry.timestamp));
+        const filename = `ItemStorageManager_v${appVersionForExport}_${formatFilenameTimestamp(firstTimestamp)}_to_${formatFilenameTimestamp(lastTimestamp)}.txt`;
+        try {
+          const path = await invoke("plugin:dialog|save", {
+            options: {
+              title: "Сохранить журнал событий",
+              defaultPath: filename,
+              filters: [{ name: "Текстовый файл", extensions: ["txt"] }],
+            },
+          });
+          if (!path) return;
+          await invoke("save_logs_to_path", {
+            path,
+            contents: entries.map((entry) => entry.message).join("\n"),
+          });
+          setLogsActionStatus(`Сохранено строк: ${entries.length}`);
+        } catch (error) {
+          console.error("Не удалось сохранить логи:", error);
+          setLogsActionStatus("Не удалось сохранить логи");
+        }
+      }
 
       function updateLogsScrollButton() {
         const remaining = logsDiv.scrollHeight - logsDiv.scrollTop - logsDiv.clientHeight;
@@ -885,6 +1342,57 @@
         logsDiv.scrollTo({ top: logsDiv.scrollHeight, behavior: "smooth" });
       });
 
+      logsDetailedToggle.addEventListener("change", renderLogs);
+      document.getElementById("logs-copy").addEventListener("click", copyLogs);
+      document.getElementById("logs-save").addEventListener("click", saveLogs);
+      document.getElementById("logs-filter-open").addEventListener("click", () => {
+        logsFilterStart.value = logDateFilter?.start === null || !logDateFilter
+          ? ""
+          : formatDateTimeInput(logDateFilter.start);
+        logsFilterEnd.value = logDateFilter?.end === null || !logDateFilter
+          ? ""
+          : formatDateTimeInput(logDateFilter.end);
+        logsFilterError.textContent = "";
+        logsFilterModal.hidden = false;
+        logsFilterStart.focus();
+      });
+      document.getElementById("logs-filter-apply").addEventListener("click", () => {
+        const startValue = logsFilterStart.value ? new Date(logsFilterStart.value).getTime() : null;
+        const endValue = logsFilterEnd.value ? new Date(logsFilterEnd.value).getTime() : null;
+        if ((startValue !== null && Number.isNaN(startValue))
+          || (endValue !== null && Number.isNaN(endValue))) {
+          logsFilterError.textContent = "Укажите корректные дату и время.";
+          return;
+        }
+        const end = endValue === null ? null : endValue + 59999;
+        if (startValue !== null && end !== null && startValue > end) {
+          logsFilterError.textContent = "Начало периода не может быть позже его окончания.";
+          return;
+        }
+        logDateFilter = startValue === null && end === null
+          ? null
+          : { start: startValue, end };
+        logsFilterModal.hidden = true;
+        renderLogs();
+      });
+      document.getElementById("logs-filter-reset").addEventListener("click", () => {
+        logsFilterStart.value = "";
+        logsFilterEnd.value = "";
+        logDateFilter = null;
+        logsFilterError.textContent = "";
+        logsFilterModal.hidden = true;
+        renderLogs();
+      });
+      logsFilterModal.addEventListener("click", (event) => {
+        if (event.target === logsFilterModal) logsFilterModal.hidden = true;
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && !logsFilterModal.hidden) {
+          logsFilterModal.hidden = true;
+        }
+      });
+      updateLogsSummary();
+
       navButtons.forEach((button) => {
         button.addEventListener("click", () => {
           activateView(button.dataset.view);
@@ -893,13 +1401,21 @@
 
       invoke("get_app_version")
         .then((version) => {
+          appVersionForExport = version;
           document.getElementById("app-version").textContent = `Версия ${version}`;
         })
         .catch((error) => console.error("Не удалось получить версию:", error));
 
       async function applyAutostart(enabled) {
-        await invoke("set_autostart_preference", { enabled });
-        await invoke(enabled ? "plugin:autostart|enable" : "plugin:autostart|disable");
+        try {
+          const currentEnabled = await invoke("plugin:autostart|is_enabled");
+          if (currentEnabled === enabled) return null;
+          await invoke(enabled ? "plugin:autostart|enable" : "plugin:autostart|disable");
+          return null;
+        } catch (error) {
+          console.error("Не удалось изменить автозапуск:", error);
+          return error;
+        }
       }
 
       async function initializeAutostart() {
@@ -920,7 +1436,7 @@
           autostartCheckbox.checked = settings.autostartEnabled;
           document.getElementById("close-to-tray").checked = settings.closeToTray;
           pathSection.style.display = "block";
-          tokenSection.style.display = settings.forceUserMode ? "none" : "block";
+          tokenSection.style.display = "block";
           settingsModal.style.display = "flex";
         } catch (e) {
           showError(e);
@@ -955,55 +1471,8 @@
       listen("log-event", (event) => {
         const msg = event.payload;
         if (!msg) return;
-
-        const updateMarker = "[UPDATE_LINK] ";
-        const updateMarkerIndex = msg.indexOf(updateMarker);
-        const isUpdateNotification = updateMarkerIndex >= 0;
-        const line = document.createElement("div");
-        if (isUpdateNotification) {
-          const updatePayload = msg.slice(updateMarkerIndex + updateMarker.length);
-          const separatorIndex = updatePayload.lastIndexOf("|");
-          const messageText = updatePayload.slice(0, separatorIndex);
-          const releaseUrl = updatePayload.slice(separatorIndex + 1).trim();
-          const timestamp = msg.slice(0, updateMarkerIndex).trim();
-          try {
-            const parsedUrl = new URL(releaseUrl);
-            if (separatorIndex > 0
-              && parsedUrl.protocol === "https:"
-              && parsedUrl.hostname === "github.com"
-              && parsedUrl.pathname.startsWith("/Phoenix-Guilds/")) {
-              const link = document.createElement("a");
-              link.href = parsedUrl.href;
-              link.target = "_blank";
-              link.rel = "noreferrer";
-              link.textContent = "Открыть последний релиз";
-              line.append(document.createTextNode(`${timestamp} ${messageText} `), link);
-            } else {
-              line.textContent = `${timestamp} ${updatePayload}`;
-            }
-          } catch {
-            line.textContent = `${timestamp} ${updatePayload}`;
-          }
-          line.className = "log-update";
-        } else {
-          line.textContent = msg;
-        }
-        const wasNearBottom = logsDiv.scrollHeight - logsDiv.scrollTop - logsDiv.clientHeight < 40;
-
-        if (!isUpdateNotification && (msg.includes("[SUCCESS]") || msg.includes("[OK]"))) {
-          line.className = "log-success";
-        } else if (!isUpdateNotification && (msg.includes("[ERROR]") || msg.includes("[WARN]") || msg.includes("[!]"))) {
-          line.className = "log-error";
-        } else if (!isUpdateNotification && (msg.includes("[INFO]") || msg.includes("[SYNC]"))) {
-          line.className = "log-info";
-        } else if (!isUpdateNotification && msg.includes("[UPDATE]")) {
-          line.className = "log-update";
-        }
-
-        logsDiv.appendChild(line);
-        if (wasNearBottom || isUpdateNotification) logsDiv.scrollTop = logsDiv.scrollHeight;
-        if (isUpdateNotification) activateView("logs-view");
-        updateLogsScrollButton();
+        appendLog(msg);
+        if (msg.includes("[UPDATE_LINK]")) activateView("logs-view");
 
         if (msg.includes("[NEED_SETUP]")) {
           showSetup();
@@ -1015,7 +1484,9 @@
           tokenSection.style.display = "block";
           pathSection.style.display = "none";
         }
-      });
+      })
+        .then(() => invoke("run_network_diagnostics"))
+        .catch((error) => console.error("Не удалось запустить сетевую диагностику:", error));
 
       // Функция для открытия диалога теперь берется из плагина корректно
       async function chooseFolder() {
@@ -1043,6 +1514,7 @@
         const path = document.getElementById("game-path").value;
         const token = document.getElementById("gh-token").value;
         const closeToTray = document.getElementById("close-to-tray").checked;
+        const autostartEnabled = autostartCheckbox.checked;
 
         try {
           await invoke("update_settings", {
@@ -1050,11 +1522,15 @@
             token,
             userMode: false,
             closeToTray,
+            autostartEnabled,
           });
-          await applyAutostart(autostartCheckbox.checked);
+          const autostartError = await applyAutostart(autostartEnabled);
 
           closeSettings();
-          document.getElementById("setup-error").textContent = "";
+          document.getElementById("setup-error").textContent = autostartError
+            ? `Настройки сохранены, но не удалось изменить автозапуск: ${autostartError}`
+            : "";
+          if (autostartError) settingsModal.style.display = "flex";
         } catch (e) {
           showError(e);
         }
@@ -1063,6 +1539,7 @@
       async function useUserMode() {
         const path = document.getElementById("game-path").value;
         const closeToTray = document.getElementById("close-to-tray").checked;
+        const autostartEnabled = autostartCheckbox.checked;
 
         try {
           await invoke("update_settings", {
@@ -1070,11 +1547,15 @@
             token: "",
             userMode: true,
             closeToTray,
+            autostartEnabled,
           });
-          await applyAutostart(autostartCheckbox.checked);
+          const autostartError = await applyAutostart(autostartEnabled);
 
           closeSettings();
-          document.getElementById("setup-error").textContent = "";
+          document.getElementById("setup-error").textContent = autostartError
+            ? `Настройки сохранены, но не удалось изменить автозапуск: ${autostartError}`
+            : "";
+          if (autostartError) settingsModal.style.display = "flex";
         } catch (e) {
           showError(e);
         }
@@ -1092,6 +1573,11 @@
           errorBox.textContent = "❌ GitHub Token недействителен";
           tokenSection.style.display = "block";
           pathSection.style.display = "none";
+          return;
+        }
+
+        if (String(e).startsWith("GITHUB_UNAVAILABLE:")) {
+          errorBox.textContent = "Не удалось связаться с GitHub. Проверьте соединение и повторите попытку; токен не сохранен.";
           return;
         }
 

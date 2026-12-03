@@ -12,9 +12,16 @@ import {
 
 const SOUND_SETTINGS_KEY = "chat_sound_settings";
 const WOW_STATUS_ENABLED_KEY = "chat_wow_status_enabled";
+const DEFAULT_CHAT_ROOM_ID = "general";
+const PRESENCE_OFFLINE_GRACE_MS = 5000;
 const SOUND_DB_NAME = "item-storage-chat-sounds";
 const SOUND_DB_STORE = "sounds";
 const soundPresetAssets = import.meta.glob("./assets/sounds/*/incoming_chat_message.mp3", {
+  eager: true,
+  query: "?url",
+  import: "default",
+});
+const roomEventSoundAssets = import.meta.glob("./assets/sounds/room_events/*.mp3", {
   eager: true,
   query: "?url",
   import: "default",
@@ -61,8 +68,22 @@ const kolobokSmiles = Object.entries(kolobokAssets).map(([path, url]) => {
   (kolobokCategoryLabels[left.category] || left.category).localeCompare(kolobokCategoryLabels[right.category] || right.category)
     || left.name.localeCompare(right.name));
 const kolobokByToken = new Map(kolobokSmiles.map((smile) => [smile.token, smile]));
+const kolobokUsageStorageKey = "chat_kolobok_usage";
+const defaultFrequentKolobokTokens = [
+  "[[kolobok:standart/smile3]]",
+  "[[kolobok:standart/wink3]]",
+  "[[kolobok:standart/clapping]]",
+  "[[kolobok:he_and_she/girl_smile]]",
+  "[[kolobok:madhouse/wacko]]",
+  "[[kolobok:other/heart]]",
+  "[[kolobok:remake/lol]]",
+  "[[kolobok:rpg/wizard]]",
+  "[[kolobok:sport/fans]]",
+  "[[kolobok:personal/pooh_lol]]",
+];
 
 const client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const presenceClientId = crypto.randomUUID();
 const byId = (id) => document.getElementById(id);
 const messageInput = byId("chat-message-input");
 const messageList = byId("chat-messages");
@@ -71,8 +92,11 @@ const chatScrollButton = byId("chat-scroll-bottom");
 const authGate = byId("chat-auth-gate");
 const roomForm = byId("chat-room-form");
 const personalForm = byId("chat-personal-form");
+const passwordResetForm = byId("chat-password-reset-form");
+const adminResetForm = byId("chat-admin-reset-form");
 const selectedFiles = [];
 const typingUsers = new Map();
+const pendingMessageSubmissions = new Map();
 const avatarCache = new Map();
 const linkPreviewRequests = new Map();
 const replyPreviewRequests = new Map();
@@ -81,6 +105,14 @@ let emojiPickerModulePromise = null;
 let myNick = "";
 let masterKey = "";
 let currentUser = null;
+let activeRoomId = DEFAULT_CHAT_ROOM_ID;
+let roomViewGeneration = 0;
+let chatRooms = [];
+const roomViewCache = new Map();
+let joinedRoomIds = new Set([DEFAULT_CHAT_ROOM_ID]);
+let roomMemberIds = new Map();
+let unreadRoomIds = new Set();
+const notifiedMessageIds = new Set();
 let pendingLogin = null;
 let oldestTimestamp = null;
 let latestMessageTimestamp = null;
@@ -90,6 +122,18 @@ let replyToId = null;
 let editingId = null;
 let editingMedia = [];
 let typingChannel = null;
+let mainPresenceChannel = null;
+let mainPresenceSubscribed = false;
+let mainPresenceInitialized = false;
+let mainPresenceInitialEnterUserId = null;
+let mainPresenceReconnectTimer = null;
+let mainPresenceUsers = new Map();
+let pendingMainPresenceEvents = new Map();
+let recentMainPresenceEvents = new Map();
+let typingPresenceSubscribed = false;
+let roomPresenceChannels = new Map();
+let roomPresenceSubscribedIds = new Set();
+let roomPresenceTrackedIds = new Set();
 let typingSendTimer = null;
 let realtimeChannels = [];
 let avatarDraft = "";
@@ -97,8 +141,11 @@ let reactionPickerRequestId = 0;
 let messagePollTimer = null;
 let messagePollInFlight = false;
 let messagePollErrorReported = false;
+let messageSendInFlight = false;
 let realtimeStatusLogged = false;
 let shouldStickToLatest = true;
+let replyNavigationActive = false;
+let replyNavigationToken = 0;
 let messageSizeObserver = null;
 let chatScrollButtonVisible = false;
 let composerSavedRange = null;
@@ -111,6 +158,11 @@ let wowGameRunning = false;
 let wowPresenceTracked = false;
 let wowGamePollTimer = null;
 let muteCountdownTimer = null;
+let imageViewerNaturalSize = null;
+let imageViewerFitScale = 1;
+let imageViewerScale = 1;
+let imageViewerReturnFocus = null;
+let appExitInProgress = false;
 
 function logChat(message) {
   const invoke = window.__TAURI__?.core?.invoke;
@@ -149,6 +201,7 @@ function isNearLatestPosition() {
 }
 
 function scrollToLatest(behavior = "auto") {
+  if (replyNavigationActive) return;
   shouldStickToLatest = true;
   const scroll = () => {
     if (shouldStickToLatest) {
@@ -170,16 +223,19 @@ function isChatAtLatest() {
     && isNearLatestPosition();
 }
 
-function updateUnreadIndicator(unread) {
+function updateUnreadIndicator(unread, atLatest = isChatAtLatest()) {
   const invoke = window.__TAURI__?.core?.invoke;
   if (!invoke) return;
-  invoke("set_chat_unread", { unread, atLatest: isChatAtLatest() }).catch((error) => {
+  invoke("set_chat_unread", { unread, atLatest }).catch((error) => {
     console.warn("Не удалось обновить индикатор новых сообщений:", error);
   });
 }
 
 function clearUnreadIfAtLatest() {
-  if (isChatAtLatest()) updateUnreadIndicator(false);
+  if (!isChatAtLatest()) return;
+  unreadRoomIds.delete(activeRoomId);
+  renderRoomTabs();
+  updateUnreadIndicator(unreadRoomIds.size > 0);
 }
 
 function renderChatUsers() {
@@ -305,18 +361,55 @@ async function loadChatUsers() {
 }
 
 function updateOnlineUsers() {
-  const presenceState = typingChannel?.presenceState?.() || {};
-  const presenceEntries = Object.entries(presenceState)
+  const globalPresenceState = mainPresenceChannel?.presenceState?.() || {};
+  const globalPresenceEntries = Object.entries(globalPresenceState)
     .filter(([, presences]) => Array.isArray(presences) && presences.length > 0);
-  onlineUserIds = new Set(presenceEntries.map(([userId]) => String(userId)));
-  wowUserIds = new Set(presenceEntries
+  const globalOnlineUserIds = new Set(globalPresenceEntries.flatMap(([presenceKey, presences]) =>
+    presences
+      .map((presence) => String(presence?.user_id || presenceKey))
+      .filter(Boolean)));
+  const globalWowUserIds = new Set(globalPresenceEntries
     .filter(([, presences]) => presences.some((presence) => presence?.playing_wow === true))
-    .map(([userId]) => String(userId)));
+    .flatMap(([presenceKey, presences]) => presences
+      .filter((presence) => presence?.playing_wow === true)
+      .map((presence) => String(presence?.user_id || presenceKey))
+      .filter(Boolean)));
   if (currentUser && wowPresenceTracked) {
-    const currentUserId = String(currentUser.id);
-    onlineUserIds.add(currentUserId);
+    globalOnlineUserIds.add(String(currentUser.id));
   }
-  if (currentUser && wowGameRunning) wowUserIds.add(String(currentUser.id));
+  if (currentUser && wowPresenceTracked && wowGameRunning) {
+    globalWowUserIds.add(String(currentUser.id));
+  }
+
+  if (activeRoomId === DEFAULT_CHAT_ROOM_ID) {
+    onlineUserIds = globalOnlineUserIds;
+    wowUserIds = globalWowUserIds;
+  } else {
+    const roomPresenceChannel = roomPresenceSubscribedIds.has(activeRoomId)
+      ? roomPresenceChannels.get(activeRoomId)
+      : null;
+    const roomPresenceState = roomPresenceChannel?.presenceState?.() || {};
+    const roomPresenceEntries = Object.entries(roomPresenceState)
+      .filter(([, presences]) => Array.isArray(presences) && presences.length > 0);
+    const roomOnlineUserIds = new Set(roomPresenceEntries.flatMap(([presenceKey, presences]) =>
+      presences
+        .map((presence) => String(presence?.user_id || presenceKey))
+        .filter(Boolean)));
+    const roomWowUserIds = new Set(roomPresenceEntries
+      .filter(([, presences]) => presences.some((presence) => presence?.playing_wow === true))
+      .flatMap(([presenceKey, presences]) => presences
+        .filter((presence) => presence?.playing_wow === true)
+        .map((presence) => String(presence?.user_id || presenceKey))
+        .filter(Boolean)));
+    if (currentUser && roomPresenceTrackedIds.has(activeRoomId)) {
+      const currentUserId = String(currentUser.id);
+      roomOnlineUserIds.add(currentUserId);
+      if (wowGameRunning) roomWowUserIds.add(currentUserId);
+    }
+    const members = roomMemberIds.get(activeRoomId) || new Set();
+    onlineUserIds = new Set([...roomOnlineUserIds].filter((userId) => members.has(userId)));
+    wowUserIds = new Set([...roomWowUserIds].filter((userId) => members.has(userId)));
+  }
   renderChatUsers();
 }
 
@@ -326,7 +419,13 @@ function isWowStatusEnabled() {
 
 async function refreshWowGamePresence(force = false) {
   const invoke = window.__TAURI__?.core?.invoke;
-  if (!currentUser || !typingChannel) return;
+  const presenceChannels = [
+    ...(mainPresenceSubscribed ? [{ roomId: null, channel: mainPresenceChannel }] : []),
+    ...[...roomPresenceChannels]
+      .filter(([roomId]) => roomPresenceSubscribedIds.has(roomId))
+      .map(([roomId, channel]) => ({ roomId, channel })),
+  ];
+  if (!currentUser || !presenceChannels.length) return;
 
   const statusEnabled = isWowStatusEnabled();
   let detectedRunning = false;
@@ -343,24 +442,32 @@ async function refreshWowGamePresence(force = false) {
   }
   const isRunning = detectedRunning;
   try {
-    if (!force && isRunning === wowGameRunning && wowPresenceTracked) return;
+    const allChannelsTracked = presenceChannels.every(({ roomId }) =>
+      roomId === null ? wowPresenceTracked : roomPresenceTrackedIds.has(roomId));
+    if (!force && isRunning === wowGameRunning && allChannelsTracked) return;
     wowGameRunning = isRunning;
     updateOnlineUsers();
     const presence = {
       user_id: String(currentUser.id),
       username: myNick,
+      client_id: presenceClientId,
     };
     if (statusEnabled) presence.playing_wow = isRunning;
-    const trackStatus = await typingChannel.track(presence);
-    if (trackStatus !== "ok") {
-      wowPresenceTracked = false;
-      logChat(`Не удалось обновить статус World of Warcraft: ${trackStatus}.`);
-      return;
+    const trackStatuses = await Promise.all(presenceChannels.map(({ channel }) => channel.track(presence)));
+    const mainChannelIndex = presenceChannels.findIndex(({ roomId }) => roomId === null);
+    wowPresenceTracked = mainChannelIndex >= 0 && trackStatuses[mainChannelIndex] === "ok";
+    for (const [index, { roomId }] of presenceChannels.entries()) {
+      if (roomId === null) continue;
+      if (trackStatuses[index] === "ok") roomPresenceTrackedIds.add(roomId);
+      else roomPresenceTrackedIds.delete(roomId);
     }
-    wowPresenceTracked = true;
+    const failedStatus = trackStatuses.find((status) => status !== "ok");
+    if (failedStatus) logChat(`Не удалось обновить статус World of Warcraft: ${failedStatus}.`);
     updateOnlineUsers();
   } catch (error) {
     wowPresenceTracked = false;
+    roomPresenceTrackedIds.clear();
+    updateOnlineUsers();
     logChat(`Не удалось проверить статус World of Warcraft: ${error.message || error}`);
   }
 }
@@ -414,16 +521,9 @@ function hashPassword(value) {
 
 function saveSession() {
   localStorage.setItem(CHAT_SESSION_KEY, JSON.stringify({
-    nick: myNick,
     key: masterKey,
-    user: {
-      id: currentUser.id,
-      username: currentUser.username,
-      avatar_url: currentUser.avatar_url,
-      role: currentUser.role,
-      display_name: currentUser.display_name || "",
-      guild_characters: normalizeGuildCharacters(currentUser.guild_characters),
-    },
+    nick: myNick,
+    user: currentUser,
     timestamp: Date.now(),
   }));
 }
@@ -535,9 +635,111 @@ personalForm.addEventListener("submit", async (event) => {
   }
 });
 
+passwordResetForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!pendingLogin) return;
+
+  setAuthError("");
+  setFormBusy(passwordResetForm, true);
+  const username = byId("chat-reset-nickname").value.trim();
+  const code = byId("chat-reset-code").value.trim().toUpperCase();
+  const password = byId("chat-reset-new-password").value;
+
+  try {
+    if (!username || !code) throw new Error("Введите логин и код восстановления.");
+    if (password.length < 8) throw new Error("Новый пароль должен содержать не менее 8 символов.");
+
+    const { error } = await client.functions.invoke("chat-password-reset", {
+      body: { action: "consume", username, code, newPassword: password },
+    });
+    if (error) throw new Error("Не удалось подтвердить код. Проверьте его и срок действия.");
+
+    byId("chat-nickname").value = username;
+    byId("chat-personal-password").value = "";
+    passwordResetForm.reset();
+    passwordResetForm.hidden = true;
+    personalForm.hidden = false;
+    byId("chat-auth-description").textContent = "Пароль обновлен. Войдите с новым паролем.";
+    byId("chat-personal-password").focus();
+  } catch (error) {
+    setAuthError(error.message || "Не удалось сбросить пароль.");
+  } finally {
+    setFormBusy(passwordResetForm, false);
+  }
+});
+
+adminResetForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!currentUser) return;
+
+  byId("chat-admin-reset-error").textContent = "";
+  setFormBusy(adminResetForm, true);
+  byId("chat-admin-reset-result").textContent = "";
+
+  try {
+    const username = byId("chat-admin-reset-nickname").value.trim();
+    const adminSecret = byId("chat-admin-reset-secret").value;
+    if (!username || !adminSecret) throw new Error("Введите логин и секрет администратора.");
+
+    const { data, error } = await client.functions.invoke("chat-password-reset", {
+      body: { action: "issue", username, adminSecret },
+    });
+    if (error || !data?.code) throw new Error("Не удалось выдать код. Проверьте секрет и логин.");
+    byId("chat-admin-reset-result").textContent = `Код для ${username}: ${data.code} (действует 15 минут)`;
+    byId("chat-admin-reset-secret").value = "";
+  } catch (error) {
+    byId("chat-admin-reset-error").textContent = error.message || "Не удалось выдать код.";
+  } finally {
+    setFormBusy(adminResetForm, false);
+  }
+});
+
+byId("chat-open-admin-reset").addEventListener("click", () => {
+  adminResetForm.reset();
+  byId("chat-admin-reset-error").textContent = "";
+  byId("chat-admin-reset-result").textContent = "";
+  byId("chat-open-admin-reset").hidden = true;
+  adminResetForm.hidden = false;
+  byId("chat-admin-reset-nickname").focus();
+});
+
+byId("chat-admin-reset-cancel").addEventListener("click", () => {
+  adminResetForm.reset();
+  adminResetForm.hidden = true;
+  byId("chat-open-admin-reset").hidden = false;
+  byId("chat-admin-reset-error").textContent = "";
+  byId("chat-admin-reset-result").textContent = "";
+});
+
+byId("chat-forgot-password").addEventListener("click", () => {
+  byId("chat-reset-nickname").value = byId("chat-nickname").value.trim();
+  personalForm.hidden = true;
+  passwordResetForm.hidden = false;
+  byId("chat-auth-title").textContent = "Восстановление пароля";
+  byId("chat-auth-description").textContent = "Введите логин, код восстановления и новый пароль.";
+  setAuthError("");
+  byId("chat-reset-code").focus();
+});
+
+byId("chat-reset-back").addEventListener("click", () => {
+  byId("chat-nickname").value = byId("chat-reset-nickname").value.trim();
+  passwordResetForm.reset();
+  passwordResetForm.hidden = true;
+  personalForm.hidden = false;
+  byId("chat-auth-title").textContent = "Личный аккаунт";
+  byId("chat-auth-description").textContent = "Введите свой логин и личный пароль.";
+  setAuthError("");
+  byId("chat-nickname").focus();
+});
+
 byId("chat-back-to-room").addEventListener("click", () => {
   pendingLogin = null;
   personalForm.hidden = true;
+  passwordResetForm.hidden = true;
+  adminResetForm.hidden = true;
+  passwordResetForm.reset();
+  adminResetForm.reset();
+  byId("chat-admin-reset-result").textContent = "";
   roomForm.hidden = false;
   byId("chat-auth-title").textContent = "Вход в чат гильдии";
   byId("chat-auth-description").textContent = "Сначала подтвердите доступ общим паролем чата.";
@@ -589,6 +791,233 @@ async function restoreSession() {
   }
 }
 
+async function loadRoomMemberships() {
+  const { data: memberships, error: membershipsError } = await client
+    .from("chat_room_members")
+    .select("room_id, profile_id");
+  if (membershipsError) throw membershipsError;
+
+  joinedRoomIds = new Set([
+    DEFAULT_CHAT_ROOM_ID,
+    ...(memberships || [])
+      .filter((membership) => String(membership.profile_id) === String(currentUser.id))
+      .map((membership) => membership.room_id),
+  ]);
+  roomMemberIds = new Map();
+  for (const membership of memberships || []) {
+    const roomId = String(membership.room_id);
+    const members = roomMemberIds.get(roomId) || new Set();
+    members.add(String(membership.profile_id));
+    roomMemberIds.set(roomId, members);
+  }
+}
+
+async function loadChatRooms() {
+  const activeRoomBeforeRefresh = activeRoomId;
+  const { data: rooms, error: roomsError } = await client
+    .from("chat_rooms")
+    .select("id, name, is_public, is_default, sort_order")
+    .order("sort_order")
+    .order("name");
+  if (roomsError) throw roomsError;
+
+  chatRooms = rooms || [];
+  if (!chatRooms.some((room) => room.id === DEFAULT_CHAT_ROOM_ID && room.is_default)) {
+    throw new Error("В Supabase не найдена основная комната. Примените миграцию chat rooms.");
+  }
+
+  await loadRoomMemberships();
+  activeRoomId = joinedRoomIds.has(activeRoomBeforeRefresh)
+    ? activeRoomBeforeRefresh
+    : DEFAULT_CHAT_ROOM_ID;
+  renderRoomTabs();
+  updateOnlineUsers();
+}
+
+function renderRoomTabs() {
+  const tabList = byId("chat-room-tabs");
+  if (!tabList) return;
+  tabList.replaceChildren();
+
+  chatRooms
+    .filter((room) => joinedRoomIds.has(room.id))
+    .forEach((room) => {
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.className = "chat-room-tab";
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-selected", String(room.id === activeRoomId));
+      tab.classList.toggle("is-active", room.id === activeRoomId);
+      tab.textContent = room.name;
+      if (unreadRoomIds.has(room.id)) {
+        const unreadDot = document.createElement("span");
+        unreadDot.className = "chat-room-unread-dot";
+        unreadDot.setAttribute("aria-label", "Новые сообщения");
+        tab.append(unreadDot);
+      }
+      tab.addEventListener("click", () => switchChatRoom(room.id));
+      tabList.append(tab);
+    });
+}
+
+function renderChatRoomsList() {
+  const list = byId("chat-rooms-list");
+  list.replaceChildren();
+  const visibleRooms = chatRooms.filter((room) => room.is_public || joinedRoomIds.has(room.id));
+
+  if (!visibleRooms.length) {
+    const empty = document.createElement("p");
+    empty.className = "chat-rooms-empty";
+    empty.textContent = "Доступных комнат пока нет.";
+    list.append(empty);
+    return;
+  }
+
+  visibleRooms.forEach((room) => {
+    const joined = joinedRoomIds.has(room.id);
+    const row = document.createElement("div");
+    row.className = "chat-room-list-row";
+    const name = document.createElement("span");
+    name.className = "chat-room-list-name";
+    name.textContent = room.name;
+    const actions = document.createElement("div");
+    actions.className = "chat-room-list-actions";
+
+    const openButton = document.createElement("button");
+    openButton.type = "button";
+    openButton.className = "chat-secondary-button";
+    openButton.textContent = joined ? "Открыть" : "Войти";
+    openButton.addEventListener("click", async () => {
+      if (!joined) {
+        const { error } = await client.from("chat_room_members").upsert(
+          { room_id: room.id, profile_id: currentUser.id },
+          { onConflict: "room_id,profile_id" },
+        );
+        if (error) {
+          showChatNotice(error.message || "Не удалось войти в комнату.");
+          return;
+        }
+        joinedRoomIds.add(room.id);
+        const members = roomMemberIds.get(room.id) || new Set();
+        members.add(String(currentUser.id));
+        roomMemberIds.set(room.id, members);
+        await syncRoomPresenceChannels();
+        updateOnlineUsers();
+        await publishRoomEvent(room.id, "enter");
+        playRoomEventSound("enter");
+      }
+      byId("chat-rooms-modal").hidden = true;
+      await switchChatRoom(room.id);
+    });
+    actions.append(openButton);
+
+    if (joined && room.id !== DEFAULT_CHAT_ROOM_ID) {
+      const leaveButton = document.createElement("button");
+      leaveButton.type = "button";
+      leaveButton.className = "chat-secondary-button";
+      leaveButton.textContent = "Выйти";
+      leaveButton.addEventListener("click", async () => {
+        const { error } = await client
+          .from("chat_room_members")
+          .delete()
+          .eq("room_id", room.id)
+          .eq("profile_id", currentUser.id);
+        if (error) {
+          showChatNotice(error.message || "Не удалось выйти из комнаты.");
+          return;
+        }
+        joinedRoomIds.delete(room.id);
+        roomMemberIds.get(room.id)?.delete(String(currentUser.id));
+        await syncRoomPresenceChannels();
+        updateOnlineUsers();
+        unreadRoomIds.delete(room.id);
+        await publishRoomEvent(room.id, "leave");
+        playRoomEventSound("leave");
+        if (activeRoomId === room.id) await switchChatRoom(DEFAULT_CHAT_ROOM_ID);
+        renderRoomTabs();
+        renderChatRoomsList();
+        updateUnreadIndicator(unreadRoomIds.size > 0);
+      });
+      actions.append(leaveButton);
+    }
+
+    row.append(name, actions);
+    list.append(row);
+  });
+}
+
+async function openChatRooms() {
+  try {
+    await loadChatRooms();
+    renderChatRoomsList();
+    byId("chat-rooms-modal").hidden = false;
+  } catch (error) {
+    logChat(`Не удалось загрузить список комнат: ${error.message || error}`);
+    showChatNotice("Не удалось загрузить комнаты. Проверьте применение миграции Supabase.");
+  }
+}
+
+async function switchChatRoom(roomId) {
+  const room = chatRooms.find((item) => item.id === roomId);
+  if (!room || !joinedRoomIds.has(roomId) || roomId === activeRoomId) return;
+
+  replyNavigationToken += 1;
+  replyNavigationActive = false;
+
+  roomViewGeneration += 1;
+  const cachedCurrentView = {
+    messages: document.createDocumentFragment(),
+    oldestTimestamp,
+    latestMessageTimestamp,
+    historyComplete,
+    scrollTop: messageList.scrollTop,
+    shouldStickToLatest,
+  };
+  messageSizeObserver?.disconnect();
+  messageSizeObserver = null;
+  while (messageList.firstChild) cachedCurrentView.messages.append(messageList.firstChild);
+  roomViewCache.set(activeRoomId, cachedCurrentView);
+
+  activeRoomId = roomId;
+  updateOnlineUsers();
+  historyLoading = false;
+  messagePollErrorReported = false;
+  chatScrollButtonVisible = false;
+  chatScrollButton.hidden = true;
+  typingUsers.clear();
+  clearComposeMode();
+  document.getElementById("chat-heading").textContent = room.name;
+  renderRoomTabs();
+  updateTypingIndicator();
+  connectTypingChannel();
+
+  const cachedView = roomViewCache.get(roomId);
+  if (cachedView) {
+    roomViewCache.delete(roomId);
+    oldestTimestamp = cachedView.oldestTimestamp;
+    latestMessageTimestamp = cachedView.latestMessageTimestamp;
+    historyComplete = cachedView.historyComplete;
+    shouldStickToLatest = cachedView.shouldStickToLatest;
+    messageList.append(cachedView.messages);
+    messageList.scrollTop = cachedView.scrollTop;
+    messageList.querySelectorAll(".chat-message").forEach(observeMessageSize);
+    updateChatScrollButton();
+    setConnectionStatus("Чат подключен", true);
+    void pollLatestMessages();
+    clearUnreadIfAtLatest();
+    return;
+  }
+
+  oldestTimestamp = null;
+  latestMessageTimestamp = null;
+  historyComplete = false;
+  shouldStickToLatest = true;
+  messageList.replaceChildren();
+  setConnectionStatus("Загрузка комнаты...");
+  await loadHistory();
+  scrollToLatest();
+}
+
 async function enterChat() {
   authGate.hidden = true;
   messageList.hidden = false;
@@ -603,8 +1032,17 @@ async function enterChat() {
   byId("chat-emoji-button").disabled = false;
   byId("chat-user-name").textContent = currentUser.username;
   byId("chat-user-avatar").src = currentUser.avatar_url || makeAvatarUrl(currentUser.username);
+  byId("chat-rooms-bar").hidden = false;
   updateMuteLabel();
   setConnectionStatus("Загрузка сообщений...");
+  try {
+    await loadChatRooms();
+  } catch (error) {
+    logChat(`Не удалось загрузить комнаты: ${error.message || error}`);
+    setConnectionStatus("Комнаты недоступны");
+    showChatNotice("Не удалось загрузить комнаты. Примените миграцию Supabase и повторите вход.");
+    return;
+  }
   await Promise.all([loadHistory(), loadChatUsers()]);
   scrollToLatest();
   connectRealtime();
@@ -653,8 +1091,59 @@ function appendMessageWithDate(container, message, node, previousDateKey) {
   return node.dataset.dateKey;
 }
 
+async function scrollToReplyMessage(messageId, roomId) {
+  const generation = roomViewGeneration;
+  const navigationToken = ++replyNavigationToken;
+  replyNavigationActive = true;
+  shouldStickToLatest = false;
+  let waitingForScrollEnd = false;
+
+  try {
+    while (!byId(`chat-message-${messageId}`) && !historyComplete) {
+      if (generation !== roomViewGeneration || roomId !== activeRoomId) return;
+      if (historyLoading) {
+        await new Promise((resolve) => window.setTimeout(resolve, 50));
+        continue;
+      }
+
+      const previousOldestTimestamp = oldestTimestamp;
+      await loadHistory(true);
+      if (!historyComplete && oldestTimestamp === previousOldestTimestamp) return;
+    }
+
+    if (generation !== roomViewGeneration || roomId !== activeRoomId) return;
+    const target = byId(`chat-message-${messageId}`);
+    if (!target) return;
+
+    const listRect = messageList.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const targetTop = messageList.scrollTop
+      + targetRect.top
+      - listRect.top
+      - (messageList.clientHeight - targetRect.height) / 2;
+    let releaseTimer;
+    const finishNavigation = () => {
+      window.clearTimeout(releaseTimer);
+      messageList.removeEventListener("scrollend", finishNavigation);
+      if (navigationToken !== replyNavigationToken) return;
+      replyNavigationActive = false;
+      shouldStickToLatest = isNearLatestPosition();
+    };
+    messageList.addEventListener("scrollend", finishNavigation, { once: true });
+    releaseTimer = window.setTimeout(finishNavigation, 2000);
+    messageList.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+    waitingForScrollEnd = true;
+  } finally {
+    if (!waitingForScrollEnd && navigationToken === replyNavigationToken) {
+      replyNavigationActive = false;
+    }
+  }
+}
+
 async function loadHistory(older = false) {
   if (!currentUser || historyLoading || historyComplete) return;
+  const roomId = activeRoomId;
+  const generation = roomViewGeneration;
   historyLoading = true;
   const oldHeight = messageList.scrollHeight;
 
@@ -663,12 +1152,14 @@ async function loadHistory(older = false) {
     let query = client
       .from("messages")
       .select("*, reactions(*), author_name:author, author:profiles(avatar_url)")
+      .eq("room_id", roomId)
       .order("created_at", { ascending: false })
       .limit(40);
     if (oldestTimestamp) query = query.lt("created_at", oldestTimestamp);
 
     const { data, error } = await query;
     if (error) throw error;
+    if (generation !== roomViewGeneration || roomId !== activeRoomId) return;
     if (!data || data.length === 0) {
       historyComplete = true;
       if (!older) {
@@ -713,11 +1204,12 @@ async function loadHistory(older = false) {
       : `Последние сообщения загружены: ${data.length}.`);
     setConnectionStatus("Чат подключен", true);
   } catch (error) {
+    if (generation !== roomViewGeneration || roomId !== activeRoomId) return;
     logChat(`Ошибка загрузки истории: ${error.message || error}`);
     setConnectionStatus("Нет связи с чатом");
     if (!older) showChatNotice(error.message || "Не удалось загрузить сообщения.");
   } finally {
-    historyLoading = false;
+    if (generation === roomViewGeneration) historyLoading = false;
   }
 }
 
@@ -727,6 +1219,36 @@ function connectRealtime() {
   const messagesChannel = client
     .channel("messages_changes")
     .on("postgres_changes", { event: "*", schema: "public", table: "messages" }, async (change) => {
+      const deletedMessage = change.eventType === "DELETE"
+        ? byId(`chat-message-${change.old?.id}`)
+        : null;
+      const eventRoomId = change.new?.room_id
+        || change.old?.room_id
+        || (change.eventType === "DELETE" && deletedMessage
+          ? deletedMessage.dataset.roomId
+          : DEFAULT_CHAT_ROOM_ID);
+      if (
+        change.eventType === "INSERT"
+        && joinedRoomIds.has(eventRoomId)
+        && isIncomingSystemEvent(change.new)
+      ) {
+        rememberMainPresenceEvent(change.new);
+        playMessageNotificationOnce(change.new);
+      }
+      if (eventRoomId !== activeRoomId) {
+        if (
+          change.eventType === "INSERT"
+          && joinedRoomIds.has(eventRoomId)
+          && isIncomingChatNotification(change.new)
+        ) {
+          unreadRoomIds.add(eventRoomId);
+          renderRoomTabs();
+          playMessageNotificationOnce(change.new);
+          updateUnreadIndicator(true, false);
+        }
+        return;
+      }
+
       if (change.eventType === "DELETE") {
         const messageNode = byId(`chat-message-${change.old.id}`);
         const separator = messageNode?.previousElementSibling;
@@ -744,18 +1266,30 @@ function connectRealtime() {
         .from("messages")
         .select("*, reactions(*), author_name:author, author:profiles(avatar_url)")
         .eq("id", change.new.id)
+        .eq("room_id", eventRoomId)
         .single();
       if (error || !data) {
         if (error) logChat(`Не удалось загрузить Realtime-сообщение: ${error.message}`);
+        return;
+      }
+      if (activeRoomId !== eventRoomId) {
+        if (change.eventType === "INSERT" && isIncomingChatNotification(data) && joinedRoomIds.has(eventRoomId)) {
+          unreadRoomIds.add(eventRoomId);
+          renderRoomTabs();
+          playMessageNotificationOnce(data);
+          updateUnreadIndicator(true, false);
+        }
         return;
       }
       const wasAtLatest = change.eventType === "INSERT" && isChatAtLatest();
       const inserted = upsertMessage(data);
       if (change.eventType === "INSERT") {
         logChat("Новое сообщение получено через Realtime.");
-        if (inserted && data.author_name !== myNick) {
-          playNotification();
-          updateUnreadIndicator(!wasAtLatest);
+        if (inserted && joinedRoomIds.has(eventRoomId) && isIncomingChatNotification(data)) {
+          playMessageNotificationOnce(data);
+          if (!wasAtLatest) unreadRoomIds.add(activeRoomId);
+          renderRoomTabs();
+          updateUnreadIndicator(unreadRoomIds.size > 0, !wasAtLatest);
         }
       } else {
         logChat("Сообщение обновлено через Realtime.");
@@ -811,11 +1345,260 @@ function connectRealtime() {
       }
     });
 
-  typingChannel = client.channel("chat-room-1", {
+  const roomMembershipsChannel = client
+    .channel("chat_room_members_changes")
+    .on("postgres_changes", { event: "*", schema: "public", table: "chat_room_members" }, async () => {
+      const previousRoomId = activeRoomId;
+      try {
+        await loadRoomMemberships();
+        await syncRoomPresenceChannels();
+        renderRoomTabs();
+        updateOnlineUsers();
+        if (!joinedRoomIds.has(previousRoomId)) {
+          await switchChatRoom(DEFAULT_CHAT_ROOM_ID);
+        }
+      } catch (error) {
+        logChat(`Не удалось обновить участников комнат: ${error.message || error}`);
+      }
+    })
+    .subscribe((status) => {
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+        logChat(`Ошибка Realtime-канала участников комнат: ${status}.`);
+      }
+    });
+
+  realtimeChannels = [messagesChannel, reactionsChannel, profilesChannel, roomMembershipsChannel];
+  connectMainPresenceChannel();
+  void syncRoomPresenceChannels();
+  connectTypingChannel();
+}
+
+function connectMainPresenceChannel() {
+  if (mainPresenceChannel) return;
+  mainPresenceChannel = client.channel("chat-global-presence", {
     config: { presence: { key: String(currentUser.id) } },
   });
-  typingChannel
+  mainPresenceChannel
     .on("broadcast", { event: "typing" }, ({ payload }) => {
+      if (activeRoomId !== DEFAULT_CHAT_ROOM_ID) return;
+      const username = payload?.user;
+      if (!username || username === myNick) return;
+      typingUsers.set(username, Date.now());
+      updateTypingIndicator();
+      window.setTimeout(() => {
+        if (Date.now() - (typingUsers.get(username) || 0) >= 3000) {
+          typingUsers.delete(username);
+          updateTypingIndicator();
+        }
+      }, 3100);
+    })
+    .on("presence", { event: "sync" }, () => {
+      handleMainPresenceSync();
+      updateOnlineUsers();
+    })
+    .subscribe((status) => {
+      if (status === "SUBSCRIBED") {
+        if (mainPresenceReconnectTimer) {
+          window.clearTimeout(mainPresenceReconnectTimer);
+          mainPresenceReconnectTimer = null;
+        }
+        mainPresenceSubscribed = true;
+        if (activeRoomId === DEFAULT_CHAT_ROOM_ID) typingPresenceSubscribed = true;
+        wowPresenceTracked = false;
+        void refreshWowGamePresence(true);
+        ensureWowGamePresencePolling();
+        updateOnlineUsers();
+        logChat("Realtime-подписка на присутствие главного чата установлена.");
+      }
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+        mainPresenceSubscribed = false;
+        if (activeRoomId === DEFAULT_CHAT_ROOM_ID) typingPresenceSubscribed = false;
+        wowPresenceTracked = false;
+        updateOnlineUsers();
+        if (!mainPresenceReconnectTimer) {
+          mainPresenceReconnectTimer = window.setTimeout(() => {
+            mainPresenceReconnectTimer = null;
+            if (mainPresenceSubscribed) return;
+            mainPresenceInitialized = false;
+            mainPresenceInitialEnterUserId = null;
+            mainPresenceUsers.clear();
+            const currentUserId = String(currentUser?.id || "");
+            if (currentUserId) recentMainPresenceEvents.delete(`${currentUserId}:enter`);
+          }, PRESENCE_OFFLINE_GRACE_MS);
+        }
+        logChat(`Ошибка Realtime-канала присутствия главного чата: ${status}.`);
+      }
+    });
+
+  realtimeChannels.push(mainPresenceChannel);
+}
+
+function handleMainPresenceSync() {
+  const presenceState = mainPresenceChannel?.presenceState?.() || {};
+  const currentUsers = new Map();
+  for (const [presenceKey, presences] of Object.entries(presenceState)) {
+    if (!Array.isArray(presences) || !presences.length) continue;
+    for (const presence of presences) {
+      const userId = String(presence?.user_id || presenceKey);
+      if (userId) currentUsers.set(userId, String(presence?.username || "Участник"));
+    }
+  }
+
+  if (!mainPresenceInitialized) {
+    mainPresenceUsers = currentUsers;
+    mainPresenceInitialized = true;
+    const currentUserId = String(currentUser?.id || "");
+    if (
+      currentUserId
+      && currentUsers.has(currentUserId)
+      && mainPresenceInitialEnterUserId !== currentUserId
+    ) {
+      mainPresenceInitialEnterUserId = currentUserId;
+      scheduleMainPresenceEvent("enter", currentUserId, currentUsers.get(currentUserId));
+    }
+    return;
+  }
+
+  const previousUsers = mainPresenceUsers;
+  mainPresenceUsers = currentUsers;
+  const currentUserId = String(currentUser?.id || "");
+  for (const [userId, username] of currentUsers) {
+    if (previousUsers.has(userId) || userId !== currentUserId) continue;
+    const pendingEvent = pendingMainPresenceEvents.get(userId);
+    if (pendingEvent?.eventType === "leave") {
+      window.clearTimeout(pendingEvent.timer);
+      pendingMainPresenceEvents.delete(userId);
+      continue;
+    }
+    scheduleMainPresenceEvent("enter", userId, username);
+  }
+  for (const [userId, username] of previousUsers) {
+    if (!currentUsers.has(userId)) scheduleMainPresenceEvent("leave", userId, username);
+  }
+}
+
+function getPresencePublisherId(presenceState) {
+  return Object.values(presenceState)
+    .flat()
+    .map((presence) => presence?.client_id)
+    .filter(Boolean)
+    .sort()[0] || null;
+}
+
+function scheduleMainPresenceEvent(eventType, userId, username) {
+  const pendingEvent = pendingMainPresenceEvents.get(userId);
+  if (pendingEvent) window.clearTimeout(pendingEvent.timer);
+  const eventKey = `${userId}:${eventType}`;
+  const announcedUntil = recentMainPresenceEvents.get(eventKey) || 0;
+  if (announcedUntil > Date.now()) {
+    pendingMainPresenceEvents.delete(userId);
+    return;
+  }
+  recentMainPresenceEvents.delete(eventKey);
+  const timer = window.setTimeout(() => {
+    pendingMainPresenceEvents.delete(userId);
+    if (!mainPresenceInitialized) return;
+    const presenceState = mainPresenceChannel?.presenceState?.() || {};
+    const userIsOnline = Object.entries(presenceState).some(([presenceKey, presences]) =>
+      Array.isArray(presences) && presences.some((presence) =>
+        String(presence?.user_id || presenceKey) === userId));
+    if ((eventType === "enter") !== userIsOnline) return;
+
+    if (eventType === "enter") {
+      const currentUserId = String(currentUser?.id || "");
+      const ownClientIsOnline = Object.entries(presenceState).some(([presenceKey, presences]) =>
+        Array.isArray(presences) && presences.some((presence) =>
+          String(presence?.user_id || presenceKey) === userId
+          && presence?.client_id === presenceClientId));
+      if (currentUserId !== userId || !ownClientIsOnline) return;
+    } else if (getPresencePublisherId(presenceState) !== presenceClientId) {
+      return;
+    }
+    void publishRoomEvent(DEFAULT_CHAT_ROOM_ID, eventType, username, userId);
+  }, eventType === "leave" ? PRESENCE_OFFLINE_GRACE_MS : 500);
+  pendingMainPresenceEvents.set(userId, { timer, eventType });
+}
+
+function rememberMainPresenceEvent(message) {
+  if (message?.room_id !== DEFAULT_CHAT_ROOM_ID) return;
+  let content;
+  try {
+    content = decryptMessage(message.payload);
+  } catch {
+    return;
+  }
+  if (!["enter", "leave"].includes(content.systemEvent)) return;
+  const userId = String(content.systemEventUserId || "");
+  if (!userId) return;
+
+  const now = Date.now();
+  for (const [key, expiresAt] of recentMainPresenceEvents) {
+    if (expiresAt <= now) recentMainPresenceEvents.delete(key);
+  }
+  recentMainPresenceEvents.set(`${userId}:${content.systemEvent}`, now + 10000);
+
+  const pendingEvent = pendingMainPresenceEvents.get(userId);
+  if (pendingEvent?.eventType === content.systemEvent) {
+    window.clearTimeout(pendingEvent.timer);
+    pendingMainPresenceEvents.delete(userId);
+  }
+}
+
+function ensureWowGamePresencePolling() {
+  if (wowGamePollTimer) return;
+  let previousPollAt = Date.now();
+  wowGamePollTimer = window.setInterval(() => {
+    const now = Date.now();
+    const resumedAfterPause = now - previousPollAt > 20000;
+    previousPollAt = now;
+    void refreshWowGamePresence(resumedAfterPause);
+  }, 10000);
+}
+
+function connectTypingChannel() {
+  if (activeRoomId === DEFAULT_CHAT_ROOM_ID) {
+    typingChannel = mainPresenceChannel;
+    typingPresenceSubscribed = mainPresenceSubscribed;
+    if (mainPresenceSubscribed) {
+      void refreshWowGamePresence(true);
+      updateOnlineUsers();
+    }
+    return;
+  }
+
+  typingChannel = roomPresenceChannels.get(activeRoomId) || null;
+  typingPresenceSubscribed = roomPresenceSubscribedIds.has(activeRoomId);
+  updateOnlineUsers();
+}
+
+async function syncRoomPresenceChannels() {
+  const desiredRoomIds = new Set([...joinedRoomIds].filter((roomId) => roomId !== DEFAULT_CHAT_ROOM_ID));
+  const channelsToRemove = [];
+  for (const [roomId, channel] of roomPresenceChannels) {
+    if (desiredRoomIds.has(roomId)) continue;
+    roomPresenceChannels.delete(roomId);
+    roomPresenceSubscribedIds.delete(roomId);
+    roomPresenceTrackedIds.delete(roomId);
+    realtimeChannels = realtimeChannels.filter((item) => item !== channel);
+    channelsToRemove.push(client.removeChannel(channel));
+  }
+  await Promise.all(channelsToRemove);
+
+  for (const roomId of desiredRoomIds) {
+    if (!roomPresenceChannels.has(roomId)) connectRoomPresenceChannel(roomId);
+  }
+  if (activeRoomId !== DEFAULT_CHAT_ROOM_ID) connectTypingChannel();
+  updateOnlineUsers();
+}
+
+function connectRoomPresenceChannel(roomId) {
+  const channel = client.channel(`chat-room-${roomId}`, {
+    config: { presence: { key: String(currentUser.id) } },
+  });
+  roomPresenceChannels.set(roomId, channel);
+  channel
+    .on("broadcast", { event: "typing" }, ({ payload }) => {
+      if (activeRoomId !== roomId) return;
       const username = payload?.user;
       if (!username || username === myNick) return;
       typingUsers.set(username, Date.now());
@@ -829,62 +1612,79 @@ function connectRealtime() {
     })
     .on("presence", { event: "sync" }, updateOnlineUsers)
     .subscribe((status) => {
+      if (roomPresenceChannels.get(roomId) !== channel) return;
       if (status === "SUBSCRIBED") {
-        wowPresenceTracked = false;
+        roomPresenceSubscribedIds.add(roomId);
+        if (activeRoomId === roomId) typingPresenceSubscribed = true;
         void refreshWowGamePresence(true);
-        if (!wowGamePollTimer) {
-          let previousPollAt = Date.now();
-          wowGamePollTimer = window.setInterval(() => {
-            const now = Date.now();
-            const resumedAfterPause = now - previousPollAt > 20000;
-            previousPollAt = now;
-            void refreshWowGamePresence(resumedAfterPause);
-          }, 10000);
-        }
+        ensureWowGamePresencePolling();
         updateOnlineUsers();
-        logChat("Realtime-канал индикатора набора и присутствия подключен.");
+        logChat("Realtime-канал комнаты подключен.");
       }
       if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
-        wowPresenceTracked = false;
-        onlineUserIds.clear();
-        wowUserIds.clear();
-        renderChatUsers();
+        roomPresenceSubscribedIds.delete(roomId);
+        roomPresenceTrackedIds.delete(roomId);
+        if (activeRoomId === roomId) typingPresenceSubscribed = false;
+        updateOnlineUsers();
         logChat(`Ошибка Realtime-канала набора и присутствия: ${status}.`);
       }
     });
 
-  realtimeChannels = [messagesChannel, reactionsChannel, profilesChannel, typingChannel];
+  realtimeChannels.push(channel);
 }
 
 async function pollLatestMessages() {
   if (!currentUser || messagePollInFlight) return;
   messagePollInFlight = true;
+  const roomId = activeRoomId;
 
   try {
     let query = client
       .from("messages")
       .select("*, reactions(*), author_name:author, author:profiles(avatar_url)")
+      .eq("room_id", roomId)
       .order("created_at", { ascending: latestMessageTimestamp !== null })
       .limit(100);
     if (latestMessageTimestamp) query = query.gte("created_at", latestMessageTimestamp);
 
     const { data, error } = await query;
     if (error) throw error;
+    if (roomId !== activeRoomId) {
+      const incomingMessage = (data || []).find(isIncomingChatNotification);
+      const incomingSystemEvent = (data || []).find(isIncomingSystemEvent);
+      if (incomingSystemEvent && joinedRoomIds.has(roomId)) {
+        playMessageNotificationOnce(incomingSystemEvent);
+      }
+      if (incomingMessage && joinedRoomIds.has(roomId)) {
+        unreadRoomIds.add(roomId);
+        renderRoomTabs();
+        playMessageNotificationOnce(incomingMessage);
+        updateUnreadIndicator(true, false);
+      }
+      return;
+    }
 
     const rows = latestMessageTimestamp ? (data || []) : (data || []).slice().reverse();
     const unseen = rows
       .filter((message) => !byId(`chat-message-${message.id}`))
       .sort((left, right) => new Date(left.created_at) - new Date(right.created_at));
-    const hasIncoming = unseen.some((message) => message.author_name !== myNick);
+    const incomingMessage = unseen.find(isIncomingChatNotification);
+    const incomingSystemEvent = unseen.find(isIncomingSystemEvent);
+    if (incomingSystemEvent && joinedRoomIds.has(roomId)) {
+      playMessageNotificationOnce(incomingSystemEvent);
+    }
+    const hasIncoming = Boolean(incomingMessage);
     const wasAtLatest = hasIncoming && isChatAtLatest();
     unseen.forEach((message) => upsertMessage(message));
     if (rows.length) latestMessageTimestamp = rows[rows.length - 1].created_at;
 
     if (unseen.length) {
       logChat(`Резервная проверка получила новые сообщения: ${unseen.length}.`);
-      if (hasIncoming) {
-        playNotification();
-        updateUnreadIndicator(!wasAtLatest);
+      if (hasIncoming && joinedRoomIds.has(roomId)) {
+        playMessageNotificationOnce(incomingMessage);
+        if (!wasAtLatest) unreadRoomIds.add(activeRoomId);
+        renderRoomTabs();
+        updateUnreadIndicator(unreadRoomIds.size > 0, !wasAtLatest);
       }
     }
     if (messagePollErrorReported) {
@@ -931,7 +1731,12 @@ function decryptMessage(payload) {
   try {
     const parsed = JSON.parse(decoded);
     if (parsed && typeof parsed === "object") {
-      return { text: String(parsed.text || ""), media: Array.isArray(parsed.media) ? parsed.media : [] };
+      return {
+        text: String(parsed.text || ""),
+        media: Array.isArray(parsed.media) ? parsed.media : [],
+        systemEvent: ["enter", "leave"].includes(parsed.systemEvent) ? parsed.systemEvent : null,
+        systemEventUserId: parsed.systemEventUserId ? String(parsed.systemEventUserId) : null,
+      };
     }
   } catch {
     // Старые сообщения сайта шифровали просто текст.
@@ -947,6 +1752,50 @@ function safeMediaUrl(value) {
   } catch {
     return null;
   }
+}
+
+function readKolobokUsage() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(kolobokUsageStorageKey) || "{}");
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) return {};
+    return Object.fromEntries(Object.entries(stored)
+      .filter(([token, usage]) => kolobokByToken.has(token) && usage && Number.isFinite(usage.count))
+      .map(([token, usage]) => [token, {
+        count: Math.max(0, Math.floor(usage.count)),
+        lastUsed: Number.isFinite(usage.lastUsed) ? usage.lastUsed : 0,
+      }]));
+  } catch {
+    return {};
+  }
+}
+
+function recordKolobokUse(token) {
+  if (!kolobokByToken.has(token)) return;
+  const usage = readKolobokUsage();
+  const previous = usage[token] || { count: 0, lastUsed: 0 };
+  usage[token] = { count: previous.count + 1, lastUsed: Date.now() };
+  try {
+    localStorage.setItem(kolobokUsageStorageKey, JSON.stringify(usage));
+  } catch {
+    // The picker remains usable when storage is unavailable.
+  }
+}
+
+function getFrequentKoloboks() {
+  const usage = readKolobokUsage();
+  const defaultOrder = new Map(defaultFrequentKolobokTokens.map((token, index) => [token, index]));
+  return kolobokSmiles
+    .filter((smile) => usage[smile.token]?.count > 0 || defaultOrder.has(smile.token))
+    .sort((left, right) => {
+      const leftUsage = usage[left.token] || { count: 0, lastUsed: 0 };
+      const rightUsage = usage[right.token] || { count: 0, lastUsed: 0 };
+      return rightUsage.count - leftUsage.count
+        || rightUsage.lastUsed - leftUsage.lastUsed
+        || (defaultOrder.get(left.token) ?? Number.MAX_SAFE_INTEGER)
+          - (defaultOrder.get(right.token) ?? Number.MAX_SAFE_INTEGER)
+        || left.token.localeCompare(right.token);
+    })
+    .slice(0, 10);
 }
 
 function createKolobokPicker(onSelect) {
@@ -975,15 +1824,44 @@ function createKolobokPicker(onSelect) {
   });
   controls.append(search, category);
 
+  const frequentSection = document.createElement("div");
+  frequentSection.className = "kolobok-picker-frequent";
+  const frequentLabel = document.createElement("span");
+  frequentLabel.className = "kolobok-picker-frequent-label";
+  frequentLabel.textContent = "Часто используемые";
+  const frequentGrid = document.createElement("div");
+  frequentGrid.className = "kolobok-picker-frequent-grid";
+  frequentSection.append(frequentLabel, frequentGrid);
+
   const grid = document.createElement("div");
   grid.className = "kolobok-picker-grid";
   const render = () => {
     const query = search.value.trim().toLowerCase();
     const selectedCategory = category.value;
+    const frequent = getFrequentKoloboks();
+    const frequentTokens = new Set(frequent.map((smile) => smile.token));
+    frequentSection.hidden = Boolean(query || selectedCategory);
+    frequentGrid.replaceChildren(...frequent.map((smile) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "kolobok-picker-item";
+      button.title = `${kolobokCategoryLabels[smile.category] || smile.category}: ${smile.title}`;
+      button.setAttribute("aria-label", button.title);
+      const image = document.createElement("img");
+      image.src = smile.url;
+      image.alt = "";
+      button.append(image);
+      button.addEventListener("click", () => {
+        recordKolobokUse(smile.token);
+        onSelect(smile.token);
+      });
+      return button;
+    }));
     const fragment = document.createDocumentFragment();
     kolobokSmiles
       .filter((smile) => (!selectedCategory || smile.category === selectedCategory)
-        && (!query || `${smile.name} ${kolobokCategoryLabels[smile.category] || smile.category}`.toLowerCase().includes(query)))
+        && (!query || `${smile.name} ${kolobokCategoryLabels[smile.category] || smile.category}`.toLowerCase().includes(query))
+        && (Boolean(query || selectedCategory) || !frequentTokens.has(smile.token)))
       .forEach((smile) => {
         const button = document.createElement("button");
         button.type = "button";
@@ -995,7 +1873,10 @@ function createKolobokPicker(onSelect) {
         image.alt = "";
         image.loading = "lazy";
         button.append(image);
-        button.addEventListener("click", () => onSelect(smile.token));
+        button.addEventListener("click", () => {
+          recordKolobokUse(smile.token);
+          onSelect(smile.token);
+        });
         fragment.append(button);
       });
     grid.replaceChildren(fragment);
@@ -1026,7 +1907,7 @@ function createKolobokPicker(onSelect) {
   licenseLink.rel = "noreferrer";
   licenseLink.textContent = "Лицензия";
   attribution.append(licenseLink);
-  panel.append(controls, grid, attribution);
+  panel.append(controls, frequentSection, grid, attribution);
   return panel;
 }
 
@@ -1233,6 +2114,7 @@ function renderMessage(message) {
   const node = document.createElement("article");
   node.className = "chat-message";
   node.id = `chat-message-${message.id}`;
+  node.dataset.roomId = message.room_id || DEFAULT_CHAT_ROOM_ID;
   node.dataset.createdAt = message.created_at;
   node.dataset.dateKey = messageDateKey(message.created_at);
 
@@ -1244,7 +2126,6 @@ function renderMessage(message) {
   if (!authorAvatar) authorAvatar = makeAvatarUrl(authorName);
   avatarCache.set(authorName, authorAvatar);
   const isOwn = authorName.toLowerCase() === myNick.toLowerCase();
-  if (isOwn) node.classList.add("is-own");
 
   let content;
   try {
@@ -1252,6 +2133,23 @@ function renderMessage(message) {
   } catch {
     content = { text: "🔒 Не удалось расшифровать сообщение", media: [] };
   }
+  if (content.systemEvent) {
+    node.classList.add("chat-system-event");
+    const text = document.createElement("span");
+    text.className = "chat-system-event-text";
+    text.textContent = content.text;
+    const time = document.createElement("time");
+    time.className = "chat-system-event-time";
+    time.dateTime = message.created_at;
+    time.textContent = new Date(message.created_at).toLocaleTimeString("ru-RU", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    node.append(text, time);
+    return node;
+  }
+  if (isOwn) node.classList.add("is-own");
 
   const meta = document.createElement("div");
   meta.className = "chat-message-meta";
@@ -1287,8 +2185,7 @@ function renderMessage(message) {
     quoteText.textContent = "Загрузка исходного сообщения...";
     quote.append(quoteAuthor, quoteText);
     quote.addEventListener("click", () => {
-      const target = byId(`chat-message-${message.reply_to_id}`);
-      target?.scrollIntoView({ behavior: "smooth", block: "center" });
+      void scrollToReplyMessage(message.reply_to_id, node.dataset.roomId);
     });
     node.append(quote);
     loadReplyPreview(message.reply_to_id).then((reply) => {
@@ -1319,6 +2216,10 @@ function renderMessage(message) {
       image.addEventListener("load", () => {
         if (shouldStickToLatest) scrollToLatest();
       }, { once: true });
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        openImageViewer(url, image.alt, link);
+      });
       link.append(image);
       media.append(link);
     }
@@ -1359,6 +2260,7 @@ function loadReplyPreview(messageId) {
       .from("messages")
       .select("author, payload")
       .eq("id", messageId)
+      .eq("room_id", activeRoomId)
       .maybeSingle()
       .then(({ data, error }) => {
         if (error || !data) return null;
@@ -1644,7 +2546,10 @@ async function deleteMessage(message) {
       const { error: storageError } = await client.storage.from("chat-media").remove(paths);
       if (storageError) console.warn("Не удалось удалить вложения:", storageError);
     }
-    const { error } = await client.from("messages").delete().eq("id", message.id);
+    const { error } = await client.from("messages")
+      .delete()
+      .eq("id", message.id)
+      .eq("room_id", activeRoomId);
     if (error) throw error;
     byId(`chat-message-${message.id}`)?.remove();
   } catch (error) {
@@ -1693,15 +2598,25 @@ function confirmChatAction(message, { title = "Подтверждение", conf
 
 async function sendMessage() {
   const text = getComposerText().trim();
-  if ((!text && selectedFiles.length === 0) || !currentUser) return;
+  if ((!text && selectedFiles.length === 0) || !currentUser || messageSendInFlight) return;
 
   const isEditing = Boolean(editingId);
+  const roomId = activeRoomId;
+  const submissionSignature = JSON.stringify({
+    roomId,
+    text,
+    replyToId,
+    files: selectedFiles.map((file) => [file.name, file.size, file.lastModified, file.type]),
+  });
+  const pendingSubmission = isEditing ? null : pendingMessageSubmissions.get(submissionSignature);
   const sendButton = byId("chat-send-button");
+  const sendStartedAt = performance.now();
+  messageSendInFlight = true;
   sendButton.disabled = true;
   logChat(isEditing ? "Сохранение изменений сообщения." : "Отправка сообщения.");
   try {
     const media = editingId ? editingMedia.slice() : [];
-    if (!editingId) {
+    if (!editingId && !pendingSubmission) {
       for (const file of selectedFiles) {
         const extension = file.name.split(".").pop().replace(/[^a-z0-9]/gi, "").slice(0, 8) || "img";
         const path = `public/${Date.now()}_${crypto.randomUUID()}.${extension}`;
@@ -1712,7 +2627,7 @@ async function sendMessage() {
       }
     }
 
-    const encrypted = CryptoJS.AES.encrypt(
+    const encrypted = pendingSubmission?.payload || CryptoJS.AES.encrypt(
       JSON.stringify({ text, media }),
       masterKey,
     ).toString();
@@ -1720,15 +2635,38 @@ async function sendMessage() {
     if (editingId) {
       const { error } = await client.from("messages")
         .update({ payload: encrypted, is_edited: true })
-        .eq("id", editingId);
+        .eq("id", editingId)
+        .eq("room_id", activeRoomId);
       if (error) throw error;
     } else {
-      const { error } = await client.from("messages").insert({
-        author: myNick,
-        payload: encrypted,
-        reply_to_id: replyToId,
-      });
-      if (error) throw error;
+      if (pendingSubmission) {
+        const { data: existingMessage, error: lookupError } = await client.from("messages")
+          .select("id")
+          .eq("room_id", roomId)
+          .eq("author", myNick)
+          .eq("payload", encrypted)
+          .limit(1)
+          .maybeSingle();
+        if (lookupError) throw lookupError;
+        if (existingMessage) {
+          pendingMessageSubmissions.delete(submissionSignature);
+        }
+      }
+
+      if (!pendingSubmission || pendingMessageSubmissions.has(submissionSignature)) {
+        pendingMessageSubmissions.set(submissionSignature, { payload: encrypted });
+        if (pendingMessageSubmissions.size > 20) {
+          pendingMessageSubmissions.delete(pendingMessageSubmissions.keys().next().value);
+        }
+        const { error } = await client.from("messages").insert({
+          author: myNick,
+          payload: encrypted,
+          reply_to_id: replyToId,
+          room_id: roomId,
+        });
+        if (error) throw error;
+        pendingMessageSubmissions.delete(submissionSignature);
+      }
     }
 
     setComposerText("");
@@ -1737,11 +2675,12 @@ async function sendMessage() {
     byId("chat-attachment-previews").replaceChildren();
     clearComposeMode();
     resizeComposer();
-    logChat(isEditing ? "Сообщение изменено успешно." : "Сообщение отправлено успешно.");
+    logChat(`${isEditing ? "Сообщение изменено" : "Сообщение отправлено"} за ${Math.round(performance.now() - sendStartedAt)} мс.`);
   } catch (error) {
-    logChat(`Ошибка отправки сообщения: ${error.message || error}`);
+    logChat(`Ошибка отправки сообщения через ${Math.round(performance.now() - sendStartedAt)} мс: ${error.message || error}`);
     showChatNotice(error.message || "Не удалось отправить сообщение.");
   } finally {
+    messageSendInFlight = false;
     sendButton.disabled = false;
     messageInput.focus();
   }
@@ -1833,14 +2772,18 @@ function setupComposer() {
     setComposerText("");
   });
   byId("chat-messages").addEventListener("scroll", () => {
-    if (messageList.scrollHeight > messageList.clientHeight) {
+    if (!replyNavigationActive && messageList.scrollHeight > messageList.clientHeight) {
       shouldStickToLatest = isNearLatestPosition();
     }
     updateChatScrollButton();
     clearUnreadIfAtLatest();
-    if (messageList.scrollTop < 50) loadHistory(true);
+    if (!replyNavigationActive && messageList.scrollTop < 50) loadHistory(true);
   });
-  chatScrollButton.addEventListener("click", () => scrollToLatest("smooth"));
+  chatScrollButton.addEventListener("click", () => {
+    replyNavigationToken += 1;
+    replyNavigationActive = false;
+    scrollToLatest("smooth");
+  });
   document.querySelectorAll("[data-view]").forEach((button) => {
     button.addEventListener("click", () => {
       if (button.dataset.view === "chat-view") {
@@ -1961,12 +2904,26 @@ function setMute(minutes) {
 function readSoundSettings() {
   try {
     const saved = JSON.parse(localStorage.getItem(SOUND_SETTINGS_KEY) || "{}");
+    const normalizeVolume = (value) => Number.isFinite(Number(value))
+      ? Math.max(0, Math.min(100, Number(value)))
+      : 70;
     return {
       preset: [...soundPresets, "Custom"].includes(saved.preset) ? saved.preset : "Default",
-      volume: Number.isFinite(Number(saved.volume)) ? Math.max(0, Math.min(100, Number(saved.volume))) : 70,
+      volume: normalizeVolume(saved.volume),
+      enterPreset: ["Default", "ICQ", "Custom"].includes(saved.enterPreset) ? saved.enterPreset : "Default",
+      enterVolume: normalizeVolume(saved.enterVolume),
+      leavePreset: ["Default", "Custom"].includes(saved.leavePreset) ? saved.leavePreset : "Default",
+      leaveVolume: normalizeVolume(saved.leaveVolume),
     };
   } catch {
-    return { preset: "Default", volume: 70 };
+    return {
+      preset: "Default",
+      volume: 70,
+      enterPreset: "Default",
+      enterVolume: 70,
+      leavePreset: "Default",
+      leaveVolume: 70,
+    };
   }
 }
 
@@ -1983,22 +2940,22 @@ function openSoundDatabase() {
   });
 }
 
-async function storeCustomSound(file) {
+async function storeCustomSound(file, soundKey = "incoming_chat_message") {
   const database = await openSoundDatabase();
   await new Promise((resolve, reject) => {
     const transaction = database.transaction(SOUND_DB_STORE, "readwrite");
-    transaction.objectStore(SOUND_DB_STORE).put({ blob: file, name: file.name }, "incoming_chat_message");
+    transaction.objectStore(SOUND_DB_STORE).put({ blob: file, name: file.name }, soundKey);
     transaction.oncomplete = resolve;
     transaction.onerror = () => reject(transaction.error);
   });
   database.close();
 }
 
-async function getCustomSound() {
+async function getCustomSound(soundKey = "incoming_chat_message") {
   const database = await openSoundDatabase();
   const result = await new Promise((resolve, reject) => {
     const request = database.transaction(SOUND_DB_STORE).objectStore(SOUND_DB_STORE)
-      .get("incoming_chat_message");
+      .get(soundKey);
     request.onsuccess = () => resolve(request.result || null);
     request.onerror = () => reject(request.error);
   });
@@ -2008,15 +2965,17 @@ async function getCustomSound() {
 
 async function selectedSoundSource() {
   const settings = readSoundSettings();
+  const fallbackSource = soundPresetAssets["./assets/sounds/Commfort/incoming_chat_message.mp3"];
   if (settings.preset === "Custom") {
     const custom = await getCustomSound();
-    return custom ? { source: URL.createObjectURL(custom.blob), name: custom.name, temporary: true } : null;
+    return custom
+      ? { source: URL.createObjectURL(custom.blob), name: custom.name, temporary: true }
+      : fallbackSource ? { source: fallbackSource } : null;
   }
   const assetPath = `./assets/sounds/${settings.preset}/incoming_chat_message.mp3`;
   const source = soundPresetAssets[assetPath];
-  // Keep the current built-in notification until the Default preset file is added.
   if (!source && settings.preset === "Default") {
-    return { source: "https://assets.mixkit.co/active_storage/sfx/2358/2358-preview.mp3" };
+    return fallbackSource ? { source: fallbackSource } : null;
   }
   return source ? { source } : null;
 }
@@ -2039,6 +2998,134 @@ function playNotification() {
   const mutedUntil = Number(localStorage.getItem("chat_mute_until") || 0);
   if (Date.now() < mutedUntil) return;
   playSelectedSound().catch((error) => console.warn("Не удалось загрузить звук уведомления:", error));
+}
+
+function playMessageNotification(message) {
+  let content = null;
+  try {
+    content = decryptMessage(message?.payload);
+  } catch {
+    // Messages from older clients may not contain the new event metadata.
+  }
+  if (content?.systemEvent) {
+    if (content.systemEventUserId === String(currentUser?.id)) return;
+    playRoomEventSound(content.systemEvent);
+    return;
+  }
+  playNotification();
+}
+
+function playMessageNotificationOnce(message) {
+  const messageId = message?.id;
+  if (messageId == null) {
+    playMessageNotification(message);
+    return;
+  }
+
+  const key = String(messageId);
+  if (notifiedMessageIds.has(key)) return;
+  notifiedMessageIds.add(key);
+  if (notifiedMessageIds.size > 200) {
+    notifiedMessageIds.delete(notifiedMessageIds.values().next().value);
+  }
+  playMessageNotification(message);
+}
+
+function isIncomingSystemEvent(message) {
+  try {
+    const content = decryptMessage(message?.payload);
+    return Boolean(
+      content.systemEvent
+      && content.systemEventUserId !== String(currentUser?.id)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isIncomingChatNotification(message) {
+  try {
+    const content = decryptMessage(message?.payload);
+    if (content.systemEvent) return false;
+  } catch {
+    // Fall back to the message author for legacy or unreadable messages.
+  }
+  return String(message?.author_name || message?.author || "") !== myNick;
+}
+
+function playRoomEventSound(eventType, ignoreMute = false) {
+  const mutedUntil = Number(localStorage.getItem("chat_mute_until") || 0);
+  if (!ignoreMute && Date.now() < mutedUntil) return;
+  const soundKind = eventType === "enter" ? "enter" : "leave";
+  const settings = readSoundSettings();
+  const preset = settings[`${soundKind}Preset`];
+  const defaultFilename = soundKind === "enter" ? "room_enter.mp3" : "room_leave.mp3";
+  const defaultSource = roomEventSoundAssets[`./assets/sounds/room_events/${defaultFilename}`]
+    || soundPresetAssets["./assets/sounds/Commfort/incoming_chat_message.mp3"];
+
+  const play = async () => {
+    let selected = null;
+    if (preset === "Custom") {
+      const custom = await getCustomSound(`user_${soundKind}`);
+      selected = custom
+        ? { source: URL.createObjectURL(custom.blob), temporary: true }
+        : { source: defaultSource };
+    } else if (soundKind === "enter" && preset === "ICQ") {
+      selected = {
+        source: roomEventSoundAssets["./assets/sounds/room_events/user_enter_icq.mp3"]
+          || soundPresetAssets["./assets/sounds/ICQ/incoming_chat_message.mp3"]
+          || defaultSource,
+      };
+    } else {
+      selected = { source: defaultSource };
+    }
+    if (!selected?.source) return;
+
+    const audio = new Audio(selected.source);
+    audio.volume = settings[`${soundKind}Volume`] / 100;
+    if (selected.temporary) audio.addEventListener("ended", () => URL.revokeObjectURL(selected.source), { once: true });
+    try {
+      await audio.play();
+    } catch (error) {
+      if (selected.temporary) URL.revokeObjectURL(selected.source);
+      console.warn("Не удалось воспроизвести звук входа или выхода:", error);
+    }
+  };
+
+  play().catch((error) => console.warn("Не удалось загрузить звук входа или выхода:", error));
+}
+
+function previewRoomEventSound(eventType) {
+  playRoomEventSound(eventType, true);
+}
+
+async function publishRoomEvent(roomId, eventType, username = myNick, userId = currentUser?.id) {
+  if (!currentUser || !username || !masterKey) return false;
+  const entered = eventType === "enter";
+  const action = entered ? "вошел" : "вышел";
+  const destination = roomId === DEFAULT_CHAT_ROOM_ID
+    ? entered ? "в чат" : "из чата"
+    : entered ? "в комнату" : "из комнаты";
+  const payload = CryptoJS.AES.encrypt(JSON.stringify({
+    text: `Пользователь ${username} ${action} ${destination}`,
+    media: [],
+    systemEvent: eventType,
+    systemEventUserId: String(userId || ""),
+  }), masterKey).toString();
+
+  try {
+    const { data, error } = await client.from("messages").insert({
+      author: myNick,
+      payload,
+      room_id: roomId,
+    }).select("*, reactions(*), author_name:author, author:profiles(avatar_url)").single();
+    if (error) throw error;
+    if (activeRoomId === roomId) upsertMessage(data);
+    return true;
+  } catch (error) {
+    logChat(`Не удалось опубликовать событие комнаты: ${error.message || error}`);
+    return false;
+  }
 }
 
 async function previewSelectedSound() {
@@ -2117,6 +3204,69 @@ async function setupSoundSettings() {
     }
   });
   byId("chat-sound-preview").addEventListener("click", previewSelectedSound);
+
+  for (const soundKind of ["enter", "leave"]) {
+    const presetControl = byId(`chat-${soundKind}-sound-type`);
+    const volumeControl = byId(`chat-${soundKind}-sound-volume`);
+    const volumeValue = byId(`chat-${soundKind}-sound-volume-value`);
+    const fileInput = byId(`chat-${soundKind}-sound-file`);
+    const fileLabel = document.querySelector(`label[for="chat-${soundKind}-sound-file"]`);
+    const fileName = byId(`chat-${soundKind}-sound-file-name`);
+    const presetKey = `${soundKind}Preset`;
+    const volumeKey = `${soundKind}Volume`;
+    presetControl.value = settings[presetKey];
+    volumeControl.value = String(settings[volumeKey]);
+    volumeValue.textContent = `${settings[volumeKey]}%`;
+
+    const updateCustomSoundControls = () => {
+      const customSelected = presetControl.value === "Custom";
+      fileLabel.hidden = !customSelected;
+      fileName.hidden = !customSelected;
+    };
+    updateCustomSoundControls();
+
+    try {
+      const custom = await getCustomSound(`user_${soundKind}`);
+      if (custom) fileName.textContent = custom.name;
+    } catch (error) {
+      console.warn("Не удалось загрузить пользовательский звук:", error);
+    }
+
+    presetControl.addEventListener("change", () => {
+      const nextSettings = readSoundSettings();
+      nextSettings[presetKey] = presetControl.value;
+      saveSoundSettings(nextSettings);
+      updateCustomSoundControls();
+    });
+    volumeControl.addEventListener("input", () => {
+      const nextSettings = readSoundSettings();
+      nextSettings[volumeKey] = Number(volumeControl.value);
+      volumeValue.textContent = `${nextSettings[volumeKey]}%`;
+      saveSoundSettings(nextSettings);
+    });
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith(".mp3")) {
+        showChatNotice("Выберите аудиофайл MP3.");
+        fileInput.value = "";
+        return;
+      }
+      try {
+        await storeCustomSound(file, `user_${soundKind}`);
+        fileName.textContent = file.name;
+        presetControl.value = "Custom";
+        const nextSettings = readSoundSettings();
+        nextSettings[presetKey] = "Custom";
+        saveSoundSettings(nextSettings);
+        updateCustomSoundControls();
+      } catch (error) {
+        console.warn("Не удалось сохранить пользовательский звук:", error);
+        showChatNotice("Не удалось сохранить выбранный звуковой файл.");
+      }
+    });
+    byId(`chat-${soundKind}-sound-preview`).addEventListener("click", () => previewRoomEventSound(soundKind));
+  }
 }
 
 function openAvatarDialog() {
@@ -2131,12 +3281,25 @@ function openUserProfileDialog() {
   byId("chat-profile-user-name").textContent = currentUser.username;
   byId("chat-profile-user-avatar").src = currentUser.avatar_url || makeAvatarUrl(currentUser.username);
   byId("chat-game-status-enabled").checked = isWowStatusEnabled();
+  byId("chat-admin-reset-settings").hidden = true;
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (invoke) {
+    invoke("get_settings").then((settings) => {
+      if (byId("chat-user-profile-modal").hidden) return;
+      byId("chat-admin-reset-settings").hidden = !settings.githubToken?.trim() || settings.forceUserMode;
+    }).catch((error) => console.warn("Не удалось определить режим администратора:", error));
+  }
   byId("chat-profile-pages").classList.remove("is-about");
   byId("chat-user-profile-modal").hidden = false;
 }
 
 function closeUserProfileDialog() {
   byId("chat-user-profile-modal").hidden = true;
+  adminResetForm.reset();
+  adminResetForm.hidden = true;
+  byId("chat-open-admin-reset").hidden = false;
+  byId("chat-admin-reset-error").textContent = "";
+  byId("chat-admin-reset-result").textContent = "";
 }
 
 function normalizeGuildCharacters(value) {
@@ -2277,13 +3440,38 @@ async function deleteAccount() {
   logout();
 }
 
-function logout() {
+async function logout(exitApp = false) {
+  if (
+    currentUser
+    && getPresencePublisherId(mainPresenceChannel?.presenceState?.() || {}) === presenceClientId
+  ) {
+    await publishRoomEvent(DEFAULT_CHAT_ROOM_ID, "leave");
+  }
   if (wowGamePollTimer) window.clearInterval(wowGamePollTimer);
   wowGamePollTimer = null;
-  realtimeChannels.forEach((channel) => client.removeChannel(channel));
+  if (mainPresenceReconnectTimer) window.clearTimeout(mainPresenceReconnectTimer);
+  mainPresenceReconnectTimer = null;
+  for (const { timer } of pendingMainPresenceEvents.values()) window.clearTimeout(timer);
+  pendingMainPresenceEvents.clear();
+  await Promise.all(realtimeChannels.map((channel) => client.removeChannel(channel)));
   realtimeChannels = [];
   typingChannel = null;
-  localStorage.removeItem(CHAT_SESSION_KEY);
+  mainPresenceChannel = null;
+  mainPresenceSubscribed = false;
+  mainPresenceInitialized = false;
+  mainPresenceUsers.clear();
+  recentMainPresenceEvents.clear();
+  typingPresenceSubscribed = false;
+  roomPresenceChannels.clear();
+  roomPresenceSubscribedIds.clear();
+  roomPresenceTrackedIds.clear();
+  roomViewCache.clear();
+  if (!exitApp) localStorage.removeItem(CHAT_SESSION_KEY);
+  if (exitApp) {
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (invoke) await invoke("exit_app");
+    return;
+  }
   window.location.reload();
 }
 
@@ -2297,6 +3485,118 @@ function showChatNotice(message) {
       if (currentUser) setConnectionStatus("Чат подключен", true);
     }, 5000);
   }
+}
+
+function setupImageViewer() {
+  const viewer = byId("chat-image-viewer");
+  const stage = byId("chat-image-viewer-stage");
+  const image = byId("chat-image-viewer-image");
+
+  byId("chat-image-viewer-close").addEventListener("click", closeImageViewer);
+  byId("chat-image-viewer-zoom-in").addEventListener("click", () => {
+    setImageViewerScale(imageViewerScale * 1.25);
+  });
+  byId("chat-image-viewer-zoom-out").addEventListener("click", () => {
+    setImageViewerScale(imageViewerScale / 1.25);
+  });
+  byId("chat-image-viewer-fit").addEventListener("click", fitImageViewer);
+  byId("chat-image-viewer-original").addEventListener("click", () => setImageViewerScale(1));
+  viewer.addEventListener("click", (event) => {
+    if (event.target === viewer || event.target === stage) closeImageViewer();
+  });
+  stage.addEventListener("wheel", (event) => {
+    if (viewer.hidden || !imageViewerNaturalSize) return;
+    event.preventDefault();
+    setImageViewerScale(imageViewerScale * (event.deltaY < 0 ? 1.15 : 1 / 1.15));
+  }, { passive: false });
+  image.addEventListener("load", () => {
+    imageViewerNaturalSize = { width: image.naturalWidth, height: image.naturalHeight };
+    fitImageViewer();
+  });
+  window.addEventListener("resize", () => {
+    if (!viewer.hidden && Math.abs(imageViewerScale - imageViewerFitScale) < 0.001) {
+      fitImageViewer();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (viewer.hidden) return;
+    if (event.key === "Escape") {
+      closeImageViewer();
+    } else if (event.key === "+" || event.key === "=") {
+      event.preventDefault();
+      setImageViewerScale(imageViewerScale * 1.25);
+    } else if (event.key === "-") {
+      event.preventDefault();
+      setImageViewerScale(imageViewerScale / 1.25);
+    } else if (event.key === "0") {
+      event.preventDefault();
+      fitImageViewer();
+    } else if (event.key === "1") {
+      event.preventDefault();
+      setImageViewerScale(1);
+    }
+  });
+}
+
+function openImageViewer(url, alt, trigger) {
+  const viewer = byId("chat-image-viewer");
+  const image = byId("chat-image-viewer-image");
+  imageViewerReturnFocus = trigger;
+  imageViewerNaturalSize = null;
+  imageViewerScale = 1;
+  imageViewerFitScale = 1;
+  image.alt = alt;
+  viewer.hidden = false;
+  image.src = url;
+  byId("chat-image-viewer-close").focus();
+}
+
+function setImageViewerScale(scale) {
+  if (!imageViewerNaturalSize) return;
+  imageViewerScale = Math.min(5, Math.max(imageViewerFitScale, scale));
+  const image = byId("chat-image-viewer-image");
+  image.style.width = `${Math.round(imageViewerNaturalSize.width * imageViewerScale)}px`;
+  image.style.height = `${Math.round(imageViewerNaturalSize.height * imageViewerScale)}px`;
+  byId("chat-image-viewer-scale").textContent = `${Math.round(imageViewerScale * 100)}%`;
+
+  const stage = byId("chat-image-viewer-stage");
+  stage.scrollLeft = Math.max(0, (stage.scrollWidth - stage.clientWidth) / 2);
+  stage.scrollTop = Math.max(0, (stage.scrollHeight - stage.clientHeight) / 2);
+}
+
+function fitImageViewer() {
+  if (!imageViewerNaturalSize) return;
+  const stage = byId("chat-image-viewer-stage");
+  const availableWidth = Math.max(100, stage.clientWidth - 48);
+  const availableHeight = Math.max(100, stage.clientHeight - 48);
+  imageViewerFitScale = Math.min(
+    1,
+    availableWidth / imageViewerNaturalSize.width,
+    availableHeight / imageViewerNaturalSize.height,
+  );
+  setImageViewerScale(imageViewerFitScale);
+}
+
+function closeImageViewer() {
+  const viewer = byId("chat-image-viewer");
+  const image = byId("chat-image-viewer-image");
+  viewer.hidden = true;
+  image.removeAttribute("src");
+  image.style.removeProperty("width");
+  image.style.removeProperty("height");
+  imageViewerNaturalSize = null;
+  if (imageViewerReturnFocus?.isConnected) imageViewerReturnFocus.focus();
+  imageViewerReturnFocus = null;
+}
+
+function setupApplicationExit() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen) return;
+  void listen("app-exit-requested", async () => {
+    if (appExitInProgress) return;
+    appExitInProgress = true;
+    await logout(true);
+  });
 }
 
 function setupPreferences() {
@@ -2350,7 +3650,7 @@ function setupPreferences() {
       closeUserProfileDialog();
     }
   });
-  byId("chat-logout").addEventListener("click", logout);
+  byId("chat-logout").addEventListener("click", () => { void logout(); });
   byId("chat-change-avatar").addEventListener("click", () => {
     closeUserProfileDialog();
     openAvatarDialog();
@@ -2365,6 +3665,18 @@ function setupPreferences() {
   });
   byId("chat-avatar-save").addEventListener("click", saveAvatar);
   byId("chat-avatar-cancel").addEventListener("click", () => { byId("chat-profile-modal").hidden = true; });
+}
+
+function setupChatRooms() {
+  const modal = byId("chat-rooms-modal");
+  byId("chat-rooms-open").addEventListener("click", openChatRooms);
+  byId("chat-rooms-close").addEventListener("click", () => { modal.hidden = true; });
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal) modal.hidden = true;
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !modal.hidden) modal.hidden = true;
+  });
 }
 
 function setupChatUsers() {
@@ -2440,5 +3752,8 @@ function setupChatUsers() {
 
 setupComposer();
 setupPreferences();
+setupImageViewer();
+setupApplicationExit();
+setupChatRooms();
 setupChatUsers();
 restoreSession();

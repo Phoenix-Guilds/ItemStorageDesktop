@@ -199,7 +199,7 @@ pub async fn perform_admin_sync<R: Runtime>(
 
     log_to_window(
         handle,
-        "[SUCCESS] Данные успешно отправлены и локальная база обновлена.".to_string(),
+        "[SYNC] Данные успешно отправлены и локальная база обновлена.".to_string(),
     );
     Ok(())
 }
@@ -482,7 +482,7 @@ pub async fn perform_sync<R: Runtime>(
                 handle,
                 "[SUCCESS] Локальная база успешно обновлена.".to_string(),
             );
-        } else if local_time > remote_time && is_admin_mode(&cfg.game_path) && !cfg.force_user_mode
+        } else if local_time > remote_time && is_admin_mode(cfg)
         {
             let content = fs::read_to_string(db_path)?;
             let local_norm = normalize_line_endings(&content);
@@ -538,24 +538,31 @@ pub fn start_sync_loop(handle: tauri::AppHandle, state_notifier: Arc<Notify>) {
                 continue;
             }
 
-            if is_admin_mode(&cfg.game_path) && !cfg.force_user_mode && cfg.github_token.is_empty()
-            {
-                log_to_window(
-                    &handle,
-                    "[!] [NEED_SETUP_TOKEN] Режим админа требует GitHub Token.".to_string(),
-                );
-
-                let _ = handle.get_webview_window("main").map(|w| w.show());
-
-                state_notifier.notified().await;
-                continue;
+            if !cfg.github_token.trim().is_empty() {
+                match github::validate_token(&cfg.github_token).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log_to_window(
+                            &handle,
+                            "[!] GitHub Token больше не действителен; запускаю пользовательский режим."
+                                .to_string(),
+                        );
+                        cfg.github_token.clear();
+                        let _ = confy::store("item-storage-manager", None, &cfg);
+                    }
+                    Err(error) => log_to_window(
+                        &handle,
+                        format!("[WARN] Не удалось проверить GitHub Token; он сохранен: {error}"),
+                    ),
+                }
             }
+            let admin_session = is_admin_mode(&cfg);
 
             let db_path = PathBuf::from(&cfg.game_path)
                 .join(r"Interface\AddOns\ItemStorageBrowser\ItemStorageDB.lua");
             let _ = perform_sync(&handle, &mut cfg, &db_path, true).await;
 
-            if is_admin_mode(&cfg.game_path) && !cfg.force_user_mode {
+            if admin_session {
                 log_to_window(
                     &handle,
                     "[INFO] Запущена АДМИНСКАЯ сессия (активный мониторинг).".to_string(),
@@ -567,25 +574,9 @@ pub fn start_sync_loop(handle: tauri::AppHandle, state_notifier: Arc<Notify>) {
                 );
             }
 
-            if !cfg.github_token.is_empty() {
-                if !github::validate_token(&cfg.github_token).await {
-                    log_to_window(
-                        &handle,
-                        "[!] GitHub Token больше не действителен.".to_string(),
-                    );
-
-                    cfg.github_token.clear();
-                    let _ = confy::store("item-storage-manager", None, &cfg);
-
-                    let _ = handle.get_webview_window("main").map(|w| w.show());
-                    state_notifier.notified().await;
-                    continue;
-                }
-            }
-
             log_to_window(&handle, "[OK] Система запущена. Мониторинг...".to_string());
 
-            if is_admin_mode(&cfg.game_path) && !cfg.force_user_mode {
+            if admin_session {
                 admin::run_admin_loop(handle.clone(), &db_path).await;
             } else {
                 user::run_user_loop(handle.clone(), &db_path).await;

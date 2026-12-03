@@ -13,8 +13,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::{env, path::PathBuf, process::Command};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use tokio::sync::Notify;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 use tauri::{
     image::Image,
@@ -38,7 +44,6 @@ struct AppState {
 struct SettingsView {
     game_path: String,
     github_token: String,
-    force_user_mode: bool,
     autostart_enabled: bool,
     close_to_tray: bool,
 }
@@ -49,10 +54,12 @@ async fn update_settings(
     token: String,
     user_mode: bool,
     close_to_tray: bool,
+    autostart_enabled: bool,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let mut cfg: AppConfig = confy::load("item-storage-manager", None).unwrap_or_default();
     cfg.close_to_tray = close_to_tray;
+    cfg.autostart_enabled = autostart_enabled;
 
     if !path.is_empty() {
         let cleaned = path.trim().replace('"', "");
@@ -65,16 +72,18 @@ async fn update_settings(
     }
 
     if user_mode {
-        cfg.force_user_mode = true;
         cfg.github_token.clear();
     } else {
         if !token.trim().is_empty() {
-            if !github::validate_token(&token).await {
-                return Err("INVALID_TOKEN".into());
+            match github::validate_token(&token).await {
+                Ok(true) => {}
+                Ok(false) => return Err("INVALID_TOKEN".into()),
+                Err(error) => {
+                    return Err(format!("GITHUB_UNAVAILABLE: {error}"));
+                }
             }
 
             cfg.github_token = token.trim().to_string();
-            cfg.force_user_mode = false;
         }
     }
 
@@ -98,7 +107,6 @@ fn get_settings() -> SettingsView {
     SettingsView {
         game_path: cfg.game_path,
         github_token: cfg.github_token,
-        force_user_mode: cfg.force_user_mode,
         autostart_enabled: cfg.autostart_enabled,
         close_to_tray: cfg.close_to_tray,
     }
@@ -114,6 +122,24 @@ fn set_autostart_preference(enabled: bool) -> Result<(), String> {
 #[tauri::command]
 fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command(rename_all = "camelCase")]
+fn save_logs_to_path(path: String, contents: String) -> Result<(), String> {
+    let mut path = PathBuf::from(path);
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+    {
+        path.set_extension("txt");
+    }
+    std::fs::write(path, contents).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -284,7 +310,283 @@ pub fn log_to_window<R: Runtime>(handle: &tauri::AppHandle<R>, msg: String) {
     let _ = handle.emit("log-event", format!("[{}] {}", timestamp, msg));
 }
 
+#[derive(Default)]
+struct NetworkSettingsHints {
+    proxy_sources: Vec<String>,
+    vpn_adapter_possible: Option<bool>,
+}
+
+#[tauri::command]
+async fn run_network_diagnostics(handle: tauri::AppHandle) {
+    log_to_window(
+        &handle,
+        "[NET][INFO] Проверка сетевого подключения...".into(),
+    );
+
+    let hints = tokio::task::spawn_blocking(detect_network_settings)
+        .await
+        .unwrap_or_default();
+    let proxy_configured = !hints.proxy_sources.is_empty();
+
+    if proxy_configured {
+        log_to_window(
+            &handle,
+            format!(
+                "[NET][INFO] Обнаружены настройки прокси: {}. Значения настроек не записываются в лог.",
+                hints.proxy_sources.join(", ")
+            ),
+        );
+    } else {
+        log_to_window(
+            &handle,
+            "[NET][INFO] Настройки прокси не обнаружены.".into(),
+        );
+    }
+
+    match hints.vpn_adapter_possible {
+        Some(true) => log_to_window(
+            &handle,
+            "[NET][INFO] По названию сетевого адаптера возможен VPN. Это не подтверждает, что трафик приложения идет через него.".into(),
+        ),
+        Some(false) => log_to_window(
+            &handle,
+            "[NET][INFO] Явных признаков VPN-адаптера не найдено; VPN этим не исключается.".into(),
+        ),
+        None => log_to_window(
+            &handle,
+            "[NET][INFO] Не удалось проверить названия сетевых адаптеров.".into(),
+        ),
+    }
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            log_to_window(
+                &handle,
+                "[NET][ERROR] Не удалось подготовить сетевые проверки.".into(),
+            );
+            return;
+        }
+    };
+
+    let (github_slow, supabase_slow) = tokio::join!(
+        check_network_endpoint(
+            handle.clone(),
+            client.clone(),
+            "GitHub",
+            "https://api.github.com/"
+        ),
+        check_network_endpoint(
+            handle.clone(),
+            client,
+            "Supabase",
+            "https://aancnktkdjotjbtdjznw.supabase.co/auth/v1/health"
+        )
+    );
+
+    if github_slow || supabase_slow {
+        if proxy_configured {
+            log_to_window(
+                &handle,
+                "[NET][WARN] При медленном соединении проверьте прокси; временно отключайте его только если это разрешено вашей сетью.".into(),
+            );
+        }
+        if hints.vpn_adapter_possible == Some(true) {
+            log_to_window(
+                &handle,
+                "[NET][WARN] Если вы управляете VPN и это разрешено, сравните скорость после временного отключения и перезапуска приложения.".into(),
+            );
+        }
+        log_to_window(
+            &handle,
+            "[NET][WARN] Проверьте DNS, интернет и файрвол. Если используете VPN или прокси и вправе менять настройки, сравните соединение без них; приложение не меняет системную маршрутизацию.".into(),
+        );
+    }
+}
+
+async fn check_network_endpoint(
+    handle: tauri::AppHandle,
+    client: reqwest::Client,
+    service: &'static str,
+    url: &'static str,
+) -> bool {
+    let started = Instant::now();
+    match client.get(url).send().await {
+        Ok(response) => {
+            let elapsed = started.elapsed();
+            let status = response.status();
+            let slow = elapsed >= Duration::from_millis(1500) || status.is_server_error();
+            let level = if slow { "[WARN]" } else { "[OK]" };
+            log_to_window(
+                &handle,
+                format!(
+                    "[NET]{level} {service}: ответ за {} мс (HTTP {}).",
+                    elapsed.as_millis(),
+                    status.as_u16()
+                ),
+            );
+            slow
+        }
+        Err(error) => {
+            let reason = if error.is_timeout() {
+                "тайм-аут"
+            } else if error.is_connect() {
+                "ошибка соединения (возможны DNS, TLS, прокси или маршрут)"
+            } else {
+                "ошибка сетевого запроса"
+            };
+            log_to_window(
+                &handle,
+                format!(
+                    "[NET][ERROR] {service}: {reason} за {} мс.",
+                    started.elapsed().as_millis()
+                ),
+            );
+            true
+        }
+    }
+}
+
+fn detect_network_settings() -> NetworkSettingsHints {
+    let mut hints = NetworkSettingsHints::default();
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        if matches!(env::var_os(name), Some(value) if !value.is_empty()) {
+            hints.proxy_sources.push(format!("переменная {name}"));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        hints.proxy_sources.extend(detect_windows_proxy_settings());
+        hints.vpn_adapter_possible = detect_possible_vpn_adapter();
+    }
+
+    hints
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_proxy_settings() -> Vec<String> {
+    let output = Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let settings = String::from_utf8_lossy(&output.stdout);
+    let mut detected = Vec::new();
+    if registry_value_is_enabled(&settings, "ProxyEnable") {
+        detected.push("прокси Windows".into());
+    }
+    if registry_value_is_enabled(&settings, "AutoDetect")
+        || registry_value_has_data(&settings, "AutoConfigURL")
+    {
+        detected.push("автонастройка прокси Windows".into());
+    }
+    detected
+}
+
+#[cfg(target_os = "windows")]
+fn registry_value_is_enabled(settings: &str, name: &str) -> bool {
+    settings.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some(name)
+            && fields.next().is_some()
+            && fields
+                .next()
+                .is_some_and(|value| value.eq_ignore_ascii_case("0x1"))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn registry_value_has_data(settings: &str, name: &str) -> bool {
+    settings.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some(name) && fields.nth(1).is_some()
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn detect_possible_vpn_adapter() -> Option<bool> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-NetAdapter | ForEach-Object { $_.Name; $_.InterfaceDescription }",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let adapters = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    Some(
+        [
+            "vpn",
+            "wireguard",
+            "wintun",
+            "tailscale",
+            "zerotier",
+            "openvpn",
+            "anyconnect",
+            "globalprotect",
+            "forti",
+            "nord",
+            "proton",
+            "mullvad",
+            "warp",
+        ]
+        .iter()
+        .any(|marker| adapters.contains(marker)),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn configure_webview2_background_timers() {
+    let mut browser_args =
+        std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    for argument in [
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
+    ] {
+        if !browser_args
+            .split_whitespace()
+            .any(|existing| existing == argument)
+        {
+            if !browser_args.is_empty() {
+                browser_args.push(' ');
+            }
+            browser_args.push_str(argument);
+        }
+    }
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", browser_args);
+}
+
 fn main() {
+    #[cfg(target_os = "windows")]
+    configure_webview2_background_timers();
+
     let window_geometry = Arc::new(Mutex::new(WindowGeometry::default()));
     let (save_window_geometry, window_geometry_events) = mpsc::channel();
 
@@ -306,7 +608,10 @@ fn main() {
             get_autostart_preference,
             set_autostart_preference,
             get_app_version,
+            save_logs_to_path,
+            exit_app,
             log_chat_event,
+            run_network_diagnostics,
             set_chat_unread,
             reset_window_geometry,
             game::is_wow_running
@@ -357,40 +662,40 @@ fn main() {
                 let event_window = window.clone();
                 let geometry = window_geometry.clone();
                 let save_geometry = save_window_geometry.clone();
-                window.on_window_event(move |event| {
-                    match event {
-                        tauri::WindowEvent::CloseRequested { api, .. } => {
-                            let cfg: AppConfig =
-                                confy::load("item-storage-manager", None).unwrap_or_default();
-                            if cfg.close_to_tray {
-                                api.prevent_close();
-                                if let Some(window) = app_handle.get_webview_window("main") {
-                                    let _ = window.hide();
-                                }
+                window.on_window_event(move |event| match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        let cfg: AppConfig =
+                            confy::load("item-storage-manager", None).unwrap_or_default();
+                        api.prevent_close();
+                        if cfg.close_to_tray {
+                            if let Some(window) = app_handle.get_webview_window("main") {
+                                let _ = window.hide();
                             }
+                        } else {
+                            let _ = app_handle.emit("app-exit-requested", ());
                         }
-                        tauri::WindowEvent::Moved(position)
-                            if !event_window.is_maximized().unwrap_or(false)
-                                && !event_window.is_minimized().unwrap_or(false) =>
-                        {
-                            if let Ok(mut geometry) = geometry.lock() {
-                                geometry.x = position.x;
-                                geometry.y = position.y;
-                                let _ = save_geometry.send(());
-                            }
-                        }
-                        tauri::WindowEvent::Resized(size)
-                            if !event_window.is_maximized().unwrap_or(false)
-                                && !event_window.is_minimized().unwrap_or(false) =>
-                        {
-                            if let Ok(mut geometry) = geometry.lock() {
-                                geometry.width = size.width;
-                                geometry.height = size.height;
-                                let _ = save_geometry.send(());
-                            }
-                        }
-                        _ => {}
                     }
+                    tauri::WindowEvent::Moved(position)
+                        if !event_window.is_maximized().unwrap_or(false)
+                            && !event_window.is_minimized().unwrap_or(false) =>
+                    {
+                        if let Ok(mut geometry) = geometry.lock() {
+                            geometry.x = position.x;
+                            geometry.y = position.y;
+                            let _ = save_geometry.send(());
+                        }
+                    }
+                    tauri::WindowEvent::Resized(size)
+                        if !event_window.is_maximized().unwrap_or(false)
+                            && !event_window.is_minimized().unwrap_or(false) =>
+                    {
+                        if let Ok(mut geometry) = geometry.lock() {
+                            geometry.width = size.width;
+                            geometry.height = size.height;
+                            let _ = save_geometry.send(());
+                        }
+                    }
+                    _ => {}
                 });
             }
             let state = handle.state::<AppState>();
@@ -416,7 +721,9 @@ fn main() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |h, event| match event.id.as_ref() {
-                    "quit" => std::process::exit(0),
+                    "quit" => {
+                        let _ = h.emit("app-exit-requested", ());
+                    }
 
                     "settings" => {
                         if let Some(window) = h.get_webview_window("main") {
