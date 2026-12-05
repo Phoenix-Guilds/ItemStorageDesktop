@@ -1134,6 +1134,81 @@
   color: #0b2e13;
 }
 
+.chat-message-read-status {
+  display: flex;
+  min-height: 13px;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: 5px;
+  color: #376147;
+  cursor: help;
+}
+
+.chat-message-delivery-checks {
+  display: inline-flex;
+  align-items: center;
+  color: #376147;
+  line-height: 1;
+}
+
+.chat-message-delivery-checks.is-read {
+  color: #2687c8;
+}
+
+.chat-message-delivery-check {
+  display: inline-block;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.chat-message-delivery-check + .chat-message-delivery-check {
+  margin-left: -5px;
+}
+
+.chat-message-send-clock {
+  position: relative;
+  display: block;
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  animation: chat-send-clock-spin 1.2s linear infinite;
+}
+
+.chat-message-send-clock::before,
+.chat-message-send-clock::after {
+  position: absolute;
+  left: 4px;
+  width: 1px;
+  content: "";
+  background: currentColor;
+  transform-origin: bottom center;
+}
+
+.chat-message-send-clock::before {
+  top: 1px;
+  height: 3px;
+}
+
+.chat-message-send-clock::after {
+  top: 3px;
+  height: 3px;
+  transform: rotate(45deg);
+}
+
+@keyframes chat-send-clock-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-message-send-clock {
+    animation: none;
+  }
+}
+
 .chat-reaction-avatars {
   display: flex;
   align-items: center;

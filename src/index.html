@@ -418,6 +418,60 @@
         font-size: 11px;
       }
 
+      .sidebar-update-notices {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .sidebar-update-notices[hidden] {
+        display: none;
+      }
+
+      .sidebar-update-link {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        width: 100%;
+        padding: 8px;
+        color: #ffe3a3;
+        background: #3a2c15;
+        border: 1px solid #98702a;
+        border-radius: 6px;
+        font-size: 11px;
+        line-height: 1.35;
+        text-decoration: none;
+      }
+
+      .sidebar-update-link:hover {
+        color: #fff3d4;
+        background: #4a3616;
+      }
+
+      .sidebar-update-link > i {
+        flex: 0 0 14px;
+        margin-top: 1px;
+        color: #ffc14f;
+        text-align: center;
+      }
+
+      .sidebar-update-copy {
+        display: flex;
+        min-width: 0;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .sidebar-update-copy strong {
+        font-size: 11px;
+      }
+
+      .sidebar-update-copy span {
+        color: #e2c784;
+        font-size: 10px;
+        overflow-wrap: anywhere;
+      }
+
       .sidebar-website {
         display: flex;
         align-items: center;
@@ -656,6 +710,24 @@
           padding: 9px 4px;
         }
 
+        .sidebar-update-notices {
+          width: 100%;
+          align-items: center;
+        }
+
+        .sidebar-update-link {
+          width: 38px;
+          min-height: 36px;
+          box-sizing: border-box;
+          align-items: center;
+          justify-content: center;
+          padding: 7px;
+        }
+
+        .sidebar-update-copy {
+          display: none;
+        }
+
         .sidebar-settings span {
           display: none;
         }
@@ -688,6 +760,7 @@
             <i class="fa-solid fa-gear" aria-hidden="true"></i>
             <span>Настройки</span>
           </button>
+          <div class="sidebar-update-notices" id="sidebar-update-notices" aria-live="polite" hidden></div>
           <div class="sidebar-version" id="app-version">Версия</div>
           <a class="sidebar-website" href="https://phoenix-guilds.github.io/nest" target="_blank" rel="noreferrer">
             <i class="fa-solid fa-globe" aria-hidden="true"></i>
@@ -1143,6 +1216,73 @@
           || message.includes("GitHub Token больше не действителен");
       }
 
+      function removeSidebarUpdateNotice(type) {
+        const container = document.getElementById("sidebar-update-notices");
+        document.getElementById(`sidebar-update-${type}`)?.remove();
+        container.hidden = container.childElementCount === 0;
+      }
+
+      function updateSidebarUpdateNotices(message) {
+        if (message.includes("[OK] Приложение актуально.")) {
+          removeSidebarUpdateNotice("application");
+        }
+        if (message.includes("[OK] Аддон ItemStorageBrowser актуален.")) {
+          removeSidebarUpdateNotice("addon");
+        }
+
+        const marker = "[UPDATE_LINK] ";
+        const markerIndex = message.indexOf(marker);
+        if (markerIndex < 0) return;
+
+        const payload = message.slice(markerIndex + marker.length);
+        const separatorIndex = payload.lastIndexOf("|");
+        if (separatorIndex <= 0) return;
+
+        const messageText = payload.slice(0, separatorIndex);
+        const releaseUrl = payload.slice(separatorIndex + 1).trim();
+        let parsedUrl;
+        try {
+          parsedUrl = new URL(releaseUrl);
+        } catch {
+          return;
+        }
+        if (
+          parsedUrl.protocol !== "https:"
+          || parsedUrl.hostname !== "github.com"
+          || !parsedUrl.pathname.startsWith("/Phoenix-Guilds/")
+        ) return;
+
+        const isAddon = messageText.includes("ItemStorageBrowser");
+        const type = isAddon ? "addon" : "application";
+        const version = messageText.match(/новая версия\s+(\S+)/i)?.[1];
+        const link = document.createElement("a");
+        link.id = `sidebar-update-${type}`;
+        link.className = "sidebar-update-link";
+        link.href = parsedUrl.href;
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        link.title = messageText;
+        link.setAttribute("aria-label", `${messageText} Открыть последний релиз.`);
+
+        const icon = document.createElement("i");
+        icon.className = "fa-solid fa-arrow-up";
+        icon.setAttribute("aria-hidden", "true");
+        const copy = document.createElement("span");
+        copy.className = "sidebar-update-copy";
+        const label = document.createElement("strong");
+        label.textContent = isAddon ? "Обновление аддона" : "Обновление приложения";
+        const release = document.createElement("span");
+        release.textContent = version ? `Последний релиз ${version}` : "Открыть последний релиз";
+        copy.append(label, release);
+        link.append(icon, copy);
+
+        const container = document.getElementById("sidebar-update-notices");
+        const existingNotice = document.getElementById(link.id);
+        if (existingNotice) existingNotice.replaceWith(link);
+        else container.append(link);
+        container.hidden = false;
+      }
+
       function createLogLine(message) {
         const updateMarker = "[UPDATE_LINK] ";
         const updateMarkerIndex = message.indexOf(updateMarker);
@@ -1471,6 +1611,7 @@
       listen("log-event", (event) => {
         const msg = event.payload;
         if (!msg) return;
+        updateSidebarUpdateNotices(msg);
         appendLog(msg);
         if (msg.includes("[UPDATE_LINK]")) activateView("logs-view");
 
