@@ -13,7 +13,8 @@ import {
 const SOUND_SETTINGS_KEY = "chat_sound_settings";
 const WOW_STATUS_ENABLED_KEY = "chat_wow_status_enabled";
 const DEFAULT_CHAT_ROOM_ID = "general";
-const PRESENCE_OFFLINE_GRACE_MS = 5000;
+const PRESENCE_OFFLINE_GRACE_MS = 3000;
+const PRESENCE_RECONNECT_GRACE_MS = 5000;
 const MAIN_PRESENCE_SESSION_KEY_PREFIX = "chat-main-presence-active:";
 const SOUND_DB_NAME = "item-storage-chat-sounds";
 const SOUND_DB_STORE = "sounds";
@@ -275,8 +276,11 @@ function renderChatUsers() {
   const filtered = chatUsers
     .filter((user) => !query || user.username.toLocaleLowerCase("ru-RU").includes(query))
     .sort((left, right) => {
+      const blockedDifference = Number(Boolean(left.is_banned)) - Number(Boolean(right.is_banned));
       const onlineDifference = Number(onlineUserIds.has(String(right.id))) - Number(onlineUserIds.has(String(left.id)));
-      return onlineDifference || left.username.localeCompare(right.username, "ru", { sensitivity: "base" });
+      return blockedDifference
+        || onlineDifference
+        || left.username.localeCompare(right.username, "ru", { sensitivity: "base" });
     });
 
   list.replaceChildren();
@@ -1722,7 +1726,7 @@ function connectMainPresenceChannel() {
             mainPresenceUsers.clear();
             const currentUserId = String(currentUser?.id || "");
             if (currentUserId) recentMainPresenceEvents.delete(`${currentUserId}:enter`);
-          }, PRESENCE_OFFLINE_GRACE_MS);
+          }, PRESENCE_RECONNECT_GRACE_MS);
         }
         logChat(`Ошибка Realtime-канала присутствия главного чата: ${status}.`);
       }
@@ -3589,8 +3593,8 @@ function isIncomingChatNotification(message) {
 function isOwnSystemEvent(message, content) {
   const eventUserId = String(content?.systemEventUserId || "");
   const currentUserId = String(currentUser?.id || "");
-  return isOwnMessage(message)
-    || Boolean(eventUserId && currentUserId && eventUserId === currentUserId);
+  if (eventUserId && currentUserId) return eventUserId === currentUserId;
+  return isOwnMessage(message);
 }
 
 function isOwnMessage(message) {
