@@ -13,9 +13,7 @@ import {
 const SOUND_SETTINGS_KEY = "chat_sound_settings";
 const WOW_STATUS_ENABLED_KEY = "chat_wow_status_enabled";
 const DEFAULT_CHAT_ROOM_ID = "general";
-const PRESENCE_OFFLINE_GRACE_MS = 3000;
-const PRESENCE_RECONNECT_GRACE_MS = 5000;
-const MAIN_PRESENCE_SESSION_KEY_PREFIX = "chat-main-presence-active:";
+const PRESENCE_OFFLINE_GRACE_MS = 5000;
 const SOUND_DB_NAME = "item-storage-chat-sounds";
 const SOUND_DB_STORE = "sounds";
 const soundPresetAssets = import.meta.glob("./assets/sounds/*/incoming_chat_message.mp3", {
@@ -125,10 +123,11 @@ let editingId = null;
 let editingMedia = [];
 let typingChannel = null;
 let mainPresenceChannel = null;
+let gamePresenceChannel = null;
 let mainPresenceSubscribed = false;
+let mainPresenceTracked = false;
 let mainPresenceInitialized = false;
 let mainPresenceInitialEnterUserId = null;
-let suppressInitialMainPresenceEnter = false;
 let mainPresenceReconnectTimer = null;
 let mainPresenceUsers = new Map();
 let pendingMainPresenceEvents = new Map();
@@ -150,19 +149,6 @@ let shouldStickToLatest = true;
 let replyNavigationActive = false;
 let replyNavigationToken = 0;
 let messageSizeObserver = null;
-let messageReadObserver = null;
-let messageReadFlushTimer = null;
-let messageReadSummaryFlushTimer = null;
-let messageReadWriteInFlight = false;
-let messageReadSummaryInFlight = false;
-let messageReadWriteErrorReported = false;
-let messageReadSummaryErrorReported = false;
-const pendingReadMessageIds = new Set();
-const submittedReadMessageIds = new Set();
-const pendingReadSummaryIds = new Set();
-const loadedReadSummaryIds = new Set();
-const ownReadMessageIds = new Set();
-const messageReadReceipts = new Map();
 let chatScrollButtonVisible = false;
 let composerSavedRange = null;
 let chatUsers = [];
@@ -171,7 +157,8 @@ let onlineUserIds = new Set();
 let wowUserIds = new Set();
 let chatUsersLoadError = false;
 let wowGameRunning = false;
-let wowPresenceTracked = false;
+let gamePresenceSubscribed = false;
+let gamePresenceTracked = false;
 let wowGamePollTimer = null;
 let muteCountdownTimer = null;
 let imageViewerNaturalSize = null;
@@ -224,7 +211,6 @@ function scrollToLatest(behavior = "auto") {
       messageList.scrollTo({ top: latestMessageScrollTop(), behavior });
       updateChatScrollButton();
       clearUnreadIfAtLatest();
-      if (!window.IntersectionObserver) scanVisibleMessagesForReads();
     }
   };
   window.requestAnimationFrame(scroll);
@@ -276,11 +262,8 @@ function renderChatUsers() {
   const filtered = chatUsers
     .filter((user) => !query || user.username.toLocaleLowerCase("ru-RU").includes(query))
     .sort((left, right) => {
-      const blockedDifference = Number(Boolean(left.is_banned)) - Number(Boolean(right.is_banned));
       const onlineDifference = Number(onlineUserIds.has(String(right.id))) - Number(onlineUserIds.has(String(left.id)));
-      return blockedDifference
-        || onlineDifference
-        || left.username.localeCompare(right.username, "ru", { sensitivity: "base" });
+      return onlineDifference || left.username.localeCompare(right.username, "ru", { sensitivity: "base" });
     });
 
   list.replaceChildren();
@@ -322,21 +305,14 @@ function renderChatUsers() {
     const guildCharacters = normalizeGuildCharacters(user.guild_characters);
     if (displayName) aboutTooltip.push(`Имя: ${displayName}`);
     if (guildCharacters.length) aboutTooltip.push(`Персонажи в гильдии: ${guildCharacters.join(", ")}`);
-    if (!isOnline) {
-      const lastOnlineAt = user.last_online_at ? new Date(user.last_online_at) : null;
-      const lastOnlineLabel = lastOnlineAt && !Number.isNaN(lastOnlineAt.getTime())
-        ? new Intl.DateTimeFormat("ru-RU", { dateStyle: "long", timeStyle: "medium" }).format(lastOnlineAt)
-        : "неизвестно";
-      aboutTooltip.push(`Последний раз онлайн: ${lastOnlineLabel}`);
-    }
-    if (wowUserIds.has(String(user.id))) aboutTooltip.push("Сейчас в игре: World of Warcraft");
-    if (aboutTooltip.length) row.title = aboutTooltip.join("\n");
+    if (aboutTooltip.length) name.title = aboutTooltip.join("\n");
     titleRow.append(name);
     if (wowUserIds.has(String(user.id))) {
       const gameBadge = document.createElement("img");
       gameBadge.className = "chat-user-game-badge";
       gameBadge.src = wowLogoUrl;
       gameBadge.alt = "";
+      gameBadge.title = "Сейчас в игре: World of Warcraft";
       gameBadge.setAttribute("aria-label", "Играет в World of Warcraft Retail");
       titleRow.append(gameBadge);
     }
@@ -361,7 +337,7 @@ async function loadChatUsers() {
   try {
     const { data, error } = await client
       .from("profiles")
-      .select("id, username, avatar_url, is_banned, display_name, guild_characters, last_online_at")
+      .select("id, username, avatar_url, is_banned, display_name, guild_characters")
       .order("username", { ascending: true });
     if (error) throw error;
     chatUsers = (data || []).map((user) => ({
@@ -377,7 +353,6 @@ async function loadChatUsers() {
         is_banned: currentUser.is_banned,
         display_name: currentUser.display_name,
         guild_characters: currentUser.guild_characters,
-        last_online_at: currentUser.last_online_at,
       });
     }
   } catch (error) {
@@ -385,25 +360,7 @@ async function loadChatUsers() {
     chatUsersLoadError = true;
     logChat(`Не удалось загрузить список пользователей: ${error.message || error}`);
   }
-  chatUsers.forEach((user) => {
-    const avatar = safeMediaUrl(user.avatar_url);
-    if (avatar) avatarCache.set(user.username.toLocaleLowerCase("ru-RU"), avatar);
-  });
-  refreshAllChatMessageAvatars();
   renderChatUsers();
-}
-
-function refreshChatMessageAvatars(container) {
-  container.querySelectorAll(".chat-message[data-author-name]").forEach((message) => {
-    const avatar = avatarCache.get(message.dataset.authorName.toLocaleLowerCase("ru-RU"));
-    const image = message.querySelector(".chat-message-avatar");
-    if (avatar && image) image.src = avatar;
-  });
-}
-
-function refreshAllChatMessageAvatars() {
-  refreshChatMessageAvatars(messageList);
-  roomViewCache.forEach((cachedView) => refreshChatMessageAvatars(cachedView.messages));
 }
 
 function updateOnlineUsers() {
@@ -414,16 +371,27 @@ function updateOnlineUsers() {
     presences
       .map((presence) => String(presence?.user_id || presenceKey))
       .filter(Boolean)));
-  const globalWowUserIds = new Set(globalPresenceEntries
-    .filter(([, presences]) => presences.some((presence) => presence?.playing_wow === true))
-    .flatMap(([presenceKey, presences]) => presences
-      .filter((presence) => presence?.playing_wow === true)
-      .map((presence) => String(presence?.user_id || presenceKey))
-      .filter(Boolean)));
-  if (currentUser && wowPresenceTracked) {
+  const gamePresenceState = gamePresenceChannel?.presenceState?.() || {};
+  const gamePresenceEntries = Object.entries(gamePresenceState)
+    .filter(([, presences]) => Array.isArray(presences) && presences.length > 0);
+  const globalWowUserIds = new Set([
+    ...globalPresenceEntries
+      .filter(([, presences]) => presences.some((presence) => presence?.playing_wow === true))
+      .flatMap(([presenceKey, presences]) => presences
+        .filter((presence) => presence?.playing_wow === true)
+        .map((presence) => String(presence?.user_id || presenceKey))
+        .filter(Boolean)),
+    ...gamePresenceEntries
+      .filter(([, presences]) => presences.some((presence) => presence?.playing_wow === true))
+      .flatMap(([presenceKey, presences]) => presences
+        .filter((presence) => presence?.playing_wow === true)
+        .map((presence) => String(presence?.user_id || presenceKey))
+        .filter(Boolean)),
+  ]);
+  if (currentUser && mainPresenceTracked) {
     globalOnlineUserIds.add(String(currentUser.id));
   }
-  if (currentUser && wowPresenceTracked && wowGameRunning) {
+  if (currentUser && gamePresenceTracked && wowGameRunning) {
     globalWowUserIds.add(String(currentUser.id));
   }
 
@@ -441,12 +409,20 @@ function updateOnlineUsers() {
       presences
         .map((presence) => String(presence?.user_id || presenceKey))
         .filter(Boolean)));
-    const roomWowUserIds = new Set(roomPresenceEntries
-      .filter(([, presences]) => presences.some((presence) => presence?.playing_wow === true))
-      .flatMap(([presenceKey, presences]) => presences
-        .filter((presence) => presence?.playing_wow === true)
-        .map((presence) => String(presence?.user_id || presenceKey))
-        .filter(Boolean)));
+    const roomWowUserIds = new Set([
+      ...roomPresenceEntries
+        .filter(([, presences]) => presences.some((presence) => presence?.playing_wow === true))
+        .flatMap(([presenceKey, presences]) => presences
+          .filter((presence) => presence?.playing_wow === true)
+          .map((presence) => String(presence?.user_id || presenceKey))
+          .filter(Boolean)),
+      ...gamePresenceEntries
+        .filter(([, presences]) => presences.some((presence) => presence?.playing_wow === true))
+        .flatMap(([presenceKey, presences]) => presences
+          .filter((presence) => presence?.playing_wow === true)
+          .map((presence) => String(presence?.user_id || presenceKey))
+          .filter(Boolean)),
+    ]);
     if (currentUser && roomPresenceTrackedIds.has(activeRoomId)) {
       const currentUserId = String(currentUser.id);
       roomOnlineUserIds.add(currentUserId);
@@ -465,13 +441,7 @@ function isWowStatusEnabled() {
 
 async function refreshWowGamePresence(force = false) {
   const invoke = window.__TAURI__?.core?.invoke;
-  const presenceChannels = [
-    ...(mainPresenceSubscribed ? [{ roomId: null, channel: mainPresenceChannel }] : []),
-    ...[...roomPresenceChannels]
-      .filter(([roomId]) => roomPresenceSubscribedIds.has(roomId))
-      .map(([roomId, channel]) => ({ roomId, channel })),
-  ];
-  if (!currentUser || !presenceChannels.length) return;
+  if (!currentUser || !gamePresenceSubscribed || !gamePresenceChannel) return;
 
   const statusEnabled = isWowStatusEnabled();
   let detectedRunning = false;
@@ -488,275 +458,35 @@ async function refreshWowGamePresence(force = false) {
   }
   const isRunning = detectedRunning;
   try {
-    const allChannelsTracked = presenceChannels.every(({ roomId }) =>
-      roomId === null ? wowPresenceTracked : roomPresenceTrackedIds.has(roomId));
-    if (!force && isRunning === wowGameRunning && allChannelsTracked) return;
+    if (!force && isRunning === wowGameRunning && gamePresenceTracked) return;
     wowGameRunning = isRunning;
     updateOnlineUsers();
     const presence = {
       user_id: String(currentUser.id),
       username: myNick,
       client_id: presenceClientId,
+      playing_wow: statusEnabled && isRunning,
     };
-    if (statusEnabled) presence.playing_wow = isRunning;
-    const trackStatuses = await Promise.all(presenceChannels.map(({ channel }) => channel.track(presence)));
-    const mainChannelIndex = presenceChannels.findIndex(({ roomId }) => roomId === null);
-    wowPresenceTracked = mainChannelIndex >= 0 && trackStatuses[mainChannelIndex] === "ok";
-    for (const [index, { roomId }] of presenceChannels.entries()) {
-      if (roomId === null) continue;
-      if (trackStatuses[index] === "ok") roomPresenceTrackedIds.add(roomId);
-      else roomPresenceTrackedIds.delete(roomId);
-    }
-    const failedStatus = trackStatuses.find((status) => status !== "ok");
-    if (failedStatus) logChat(`Не удалось обновить статус World of Warcraft: ${failedStatus}.`);
+    const trackStatus = await gamePresenceChannel.track(presence);
+    gamePresenceTracked = trackStatus === "ok";
+    if (!gamePresenceTracked) logChat(`Не удалось обновить статус World of Warcraft: ${trackStatus}.`);
     updateOnlineUsers();
   } catch (error) {
-    wowPresenceTracked = false;
-    roomPresenceTrackedIds.clear();
+    gamePresenceTracked = false;
     updateOnlineUsers();
     logChat(`Не удалось проверить статус World of Warcraft: ${error.message || error}`);
   }
 }
 
 function observeMessageSize(message) {
-  if (window.ResizeObserver) {
-    if (!messageSizeObserver) {
-      messageSizeObserver = new ResizeObserver(() => {
-        if (shouldStickToLatest) messageList.scrollTop = latestMessageScrollTop();
-        updateChatScrollButton();
-      });
-    }
-    messageSizeObserver.observe(message);
-  }
-  observeMessageForReads(message);
-}
-
-function isChatVisibleAndFocused() {
-  return Boolean(currentUser)
-    && byId("chat-view").classList.contains("is-active")
-    && !messageList.hidden
-    && document.visibilityState === "visible"
-    && document.hasFocus();
-}
-
-function observeMessageForReads(message) {
-  if (!window.IntersectionObserver || message.classList.contains("chat-system-event")) return;
-  if (!messageReadObserver) {
-    messageReadObserver = new IntersectionObserver((entries) => {
-      if (!isChatVisibleAndFocused()) return;
-      entries.forEach((entry) => {
-        if (entry.isIntersecting && entry.intersectionRatio > 0) {
-          queueVisibleMessageRead(entry.target);
-        }
-      });
-    }, { root: messageList, threshold: 0 });
-  }
-  messageReadObserver.observe(message);
-}
-
-function queueVisibleMessageRead(message) {
-  if (!isChatVisibleAndFocused() || !message.isConnected || !messageList.contains(message)) return;
-  if (message.classList.contains("is-own") && message.dataset.deliveryStatus === "sending") return;
-  const messageId = String(message.dataset.messageId || "");
-  if (!messageId) return;
-
-  if (message.classList.contains("is-own")) {
-    if (loadedReadSummaryIds.has(messageId) || pendingReadSummaryIds.has(messageId)) return;
-    pendingReadSummaryIds.add(messageId);
-    scheduleMessageReadSummaryFlush();
-    return;
-  }
-
-  if (submittedReadMessageIds.has(messageId) || pendingReadMessageIds.has(messageId)) return;
-  pendingReadMessageIds.add(messageId);
-  scheduleMessageReadFlush();
-}
-
-function scheduleMessageReadFlush(delay = 350) {
-  if (messageReadFlushTimer !== null) return;
-  messageReadFlushTimer = window.setTimeout(() => {
-    messageReadFlushTimer = null;
-    void flushPendingMessageReads();
-  }, delay);
-}
-
-async function flushPendingMessageReads() {
-  if (
-    messageReadWriteInFlight
-    || !pendingReadMessageIds.size
-    || !isChatVisibleAndFocused()
-  ) return;
-
-  const messageIds = [...pendingReadMessageIds].slice(0, 100);
-  const profileId = currentUser.id;
-  messageReadWriteInFlight = true;
-  let retryDelay = 100;
-  try {
-    const { error } = await client.from("message_reads").upsert(
-      messageIds.map((messageId) => ({ message_id: messageId, profile_id: profileId })),
-      { onConflict: "message_id,profile_id", ignoreDuplicates: true },
-    );
-    if (error) throw error;
-    messageIds.forEach((messageId) => {
-      pendingReadMessageIds.delete(messageId);
-      submittedReadMessageIds.add(messageId);
+  if (!window.ResizeObserver) return;
+  if (!messageSizeObserver) {
+    messageSizeObserver = new ResizeObserver(() => {
+      if (shouldStickToLatest) messageList.scrollTop = latestMessageScrollTop();
+      updateChatScrollButton();
     });
-    messageReadWriteErrorReported = false;
-  } catch (error) {
-    retryDelay = 5000;
-    if (!messageReadWriteErrorReported) {
-      logChat(`Не удалось сохранить отметки о прочтении: ${error.message || error}`);
-      messageReadWriteErrorReported = true;
-    }
-  } finally {
-    messageReadWriteInFlight = false;
-    if (pendingReadMessageIds.size && isChatVisibleAndFocused()) {
-      scheduleMessageReadFlush(retryDelay);
-    }
   }
-}
-
-function scheduleMessageReadSummaryFlush(delay = 200) {
-  if (messageReadSummaryFlushTimer !== null) return;
-  messageReadSummaryFlushTimer = window.setTimeout(() => {
-    messageReadSummaryFlushTimer = null;
-    void flushPendingMessageReadSummaries();
-  }, delay);
-}
-
-async function flushPendingMessageReadSummaries() {
-  if (
-    messageReadSummaryInFlight
-    || !pendingReadSummaryIds.size
-    || !isChatVisibleAndFocused()
-  ) return;
-
-  const messageIds = [...pendingReadSummaryIds].slice(0, 6);
-  messageReadSummaryInFlight = true;
-  let retryDelay = 100;
-  try {
-    const { data, error } = await client
-      .from("message_reads")
-      .select("message_id, profile_id, reader:profiles(username)")
-      .in("message_id", messageIds);
-    if (error) throw error;
-
-    messageIds.forEach((messageId) => {
-      pendingReadSummaryIds.delete(messageId);
-      loadedReadSummaryIds.add(messageId);
-    });
-    (data || []).forEach((receipt) => {
-      mergeMessageReadReceipt(
-        receipt.message_id,
-        receipt.profile_id,
-        receipt.reader?.username || "Участник",
-      );
-    });
-    messageReadSummaryErrorReported = false;
-  } catch (error) {
-    retryDelay = 5000;
-    if (!messageReadSummaryErrorReported) {
-      logChat(`Не удалось загрузить список прочитавших: ${error.message || error}`);
-      messageReadSummaryErrorReported = true;
-    }
-  } finally {
-    messageReadSummaryInFlight = false;
-    if (pendingReadSummaryIds.size && isChatVisibleAndFocused()) {
-      scheduleMessageReadSummaryFlush(retryDelay);
-    }
-  }
-}
-
-function mergeMessageReadReceipt(messageId, profileId, username) {
-  const messageKey = String(messageId || "");
-  const profileKey = String(profileId || "");
-  if (!messageKey || !profileKey || !ownReadMessageIds.has(messageKey)) return;
-
-  if (!messageReadReceipts.has(messageKey)) messageReadReceipts.set(messageKey, new Map());
-  messageReadReceipts.get(messageKey).set(profileKey, String(username || "Участник"));
-  const status = byId(`chat-message-${messageKey}`)?.querySelector(".chat-message-read-status");
-  if (status) renderMessageReadStatus(status);
-}
-
-function renderMessageReadStatus(status) {
-  if (status.dataset.deliveryStatus === "sending") {
-    const clock = document.createElement("span");
-    clock.className = "chat-message-send-clock";
-    clock.setAttribute("aria-hidden", "true");
-    status.replaceChildren(clock);
-    status.title = "Ожидает подтверждения отправки";
-    status.setAttribute("aria-label", "Сообщение отправляется");
-    return;
-  }
-
-  const receipts = messageReadReceipts.get(String(status.dataset.messageId)) || new Map();
-  const names = [...receipts.values()].sort((left, right) =>
-    left.localeCompare(right, "ru", { sensitivity: "base" }));
-  const checks = document.createElement("span");
-  checks.className = `chat-message-delivery-checks${receipts.size ? " is-read" : ""}`;
-  checks.setAttribute("aria-hidden", "true");
-  const firstCheck = document.createElement("span");
-  firstCheck.className = "chat-message-delivery-check";
-  firstCheck.textContent = "✓";
-  checks.append(firstCheck);
-  if (receipts.size) {
-    const secondCheck = document.createElement("span");
-    secondCheck.className = "chat-message-delivery-check";
-    secondCheck.textContent = "✓";
-    checks.append(secondCheck);
-  }
-  status.replaceChildren(checks);
-  status.title = receipts.size
-    ? `Прочитали: ${receipts.size}\n${names.join(", ")}`
-    : "Прочитали: 0\nОтправлено. Пока никто не прочитал.";
-  status.setAttribute("aria-label", receipts.size
-    ? `Прочитали ${receipts.size}: ${names.join(", ")}`
-    : "Отправлено. Прочитали 0.");
-}
-
-function scanVisibleMessagesForReads() {
-  if (!isChatVisibleAndFocused()) return;
-  const bounds = messageList.getBoundingClientRect();
-  const top = bounds.top + messageList.clientTop;
-  const bottom = top + messageList.clientHeight;
-  const left = bounds.left + messageList.clientLeft;
-  const right = left + messageList.clientWidth;
-  messageList.querySelectorAll(".chat-message:not(.chat-system-event)").forEach((message) => {
-    const rect = message.getBoundingClientRect();
-    if (rect.bottom > top && rect.top < bottom && rect.right > left && rect.left < right) {
-      queueVisibleMessageRead(message);
-    }
-  });
-  if (pendingReadMessageIds.size) scheduleMessageReadFlush();
-  if (pendingReadSummaryIds.size) scheduleMessageReadSummaryFlush();
-}
-
-function forgetMessageReadState(messageId) {
-  const key = String(messageId || "");
-  if (!key) return;
-  const message = byId(`chat-message-${key}`);
-  if (message) messageReadObserver?.unobserve(message);
-  ownReadMessageIds.delete(key);
-  messageReadReceipts.delete(key);
-  pendingReadMessageIds.delete(key);
-  submittedReadMessageIds.delete(key);
-  pendingReadSummaryIds.delete(key);
-  loadedReadSummaryIds.delete(key);
-}
-
-function clearMessageReadState() {
-  if (messageReadFlushTimer !== null) window.clearTimeout(messageReadFlushTimer);
-  if (messageReadSummaryFlushTimer !== null) window.clearTimeout(messageReadSummaryFlushTimer);
-  messageReadFlushTimer = null;
-  messageReadSummaryFlushTimer = null;
-  messageReadObserver?.disconnect();
-  messageReadObserver = null;
-  pendingReadMessageIds.clear();
-  submittedReadMessageIds.clear();
-  pendingReadSummaryIds.clear();
-  loadedReadSummaryIds.clear();
-  ownReadMessageIds.clear();
-  messageReadReceipts.clear();
+  messageSizeObserver.observe(message);
 }
 
 function loadEmojiPicker() {
@@ -1042,7 +772,7 @@ async function restoreSession() {
 
     const { data: profile, error } = await client
       .from("profiles")
-      .select("id, username, avatar_url, role, is_banned, display_name, guild_characters, last_online_at")
+      .select("id, username, avatar_url, role, is_banned, display_name, guild_characters")
       .eq("id", currentUser.id)
       .maybeSingle();
     if (error) throw error;
@@ -1251,8 +981,6 @@ async function switchChatRoom(roomId) {
   };
   messageSizeObserver?.disconnect();
   messageSizeObserver = null;
-  messageReadObserver?.disconnect();
-  messageReadObserver = null;
   while (messageList.firstChild) cachedCurrentView.messages.append(messageList.firstChild);
   roomViewCache.set(activeRoomId, cachedCurrentView);
 
@@ -1278,15 +1006,11 @@ async function switchChatRoom(roomId) {
     shouldStickToLatest = cachedView.shouldStickToLatest;
     messageList.append(cachedView.messages);
     messageList.scrollTop = cachedView.scrollTop;
-    messageList.querySelectorAll(".chat-message-read-status").forEach((status) => {
-      renderMessageReadStatus(status);
-    });
     messageList.querySelectorAll(".chat-message").forEach(observeMessageSize);
     updateChatScrollButton();
     setConnectionStatus("Чат подключен", true);
     void pollLatestMessages();
     clearUnreadIfAtLatest();
-    if (!window.IntersectionObserver) scanVisibleMessagesForReads();
     return;
   }
 
@@ -1433,7 +1157,7 @@ async function loadHistory(older = false) {
     if (!older) logChat("Загружаю последние сообщения.");
     let query = client
       .from("messages")
-      .select("*, reactions(*), author_name:author")
+      .select("*, reactions(*), author_name:author, author:profiles(avatar_url)")
       .eq("room_id", roomId)
       .order("created_at", { ascending: false })
       .limit(40);
@@ -1509,7 +1233,6 @@ function connectRealtime() {
         || (change.eventType === "DELETE" && deletedMessage
           ? deletedMessage.dataset.roomId
           : DEFAULT_CHAT_ROOM_ID);
-      if (change.eventType === "DELETE") forgetMessageReadState(change.old?.id);
       if (
         change.eventType === "INSERT"
         && joinedRoomIds.has(eventRoomId)
@@ -1547,7 +1270,7 @@ function connectRealtime() {
       }
       const { data, error } = await client
         .from("messages")
-        .select("*, reactions(*), author_name:author")
+        .select("*, reactions(*), author_name:author, author:profiles(avatar_url)")
         .eq("id", change.new.id)
         .eq("room_id", eventRoomId)
         .single();
@@ -1602,20 +1325,6 @@ function connectRealtime() {
       if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") logChat(`Ошибка Realtime-канала реакций: ${status}.`);
     });
 
-  const messageReadsChannel = client
-    .channel("message_reads_changes")
-    .on("postgres_changes", { event: "INSERT", schema: "public", table: "message_reads" }, ({ new: receipt }) => {
-      const profileId = String(receipt?.profile_id || "");
-      const reader = chatUsers.find((user) => String(user.id) === profileId)
-        || (currentUser && String(currentUser.id) === profileId ? currentUser : null);
-      mergeMessageReadReceipt(receipt?.message_id, profileId, reader?.username || "Участник");
-    })
-    .subscribe((status) => {
-      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-        logChat(`Ошибка Realtime-канала прочтений: ${status}.`);
-      }
-    });
-
   const profilesChannel = client
     .channel("profiles_changes")
     .on("postgres_changes", { event: "UPDATE", schema: "public", table: "profiles" }, (change) => {
@@ -1627,7 +1336,6 @@ function connectRealtime() {
           avatar_url: updatedProfile.avatar_url,
           display_name: updatedProfile.display_name,
           guild_characters: updatedProfile.guild_characters,
-          last_online_at: updatedProfile.last_online_at,
         });
       }
       if (currentUser && String(currentUser.id) === String(updatedProfile.id)) {
@@ -1665,17 +1373,15 @@ function connectRealtime() {
       }
     });
 
-  realtimeChannels = [messagesChannel, reactionsChannel, messageReadsChannel, profilesChannel, roomMembershipsChannel];
+  realtimeChannels = [messagesChannel, reactionsChannel, profilesChannel, roomMembershipsChannel];
   connectMainPresenceChannel();
+  connectGamePresenceChannel();
   void syncRoomPresenceChannels();
   connectTypingChannel();
 }
 
 function connectMainPresenceChannel() {
   if (mainPresenceChannel) return;
-  suppressInitialMainPresenceEnter = sessionStorage.getItem(
-    `${MAIN_PRESENCE_SESSION_KEY_PREFIX}${currentUser.id}`,
-  ) === "true";
   mainPresenceChannel = client.channel("chat-global-presence", {
     config: { presence: { key: String(currentUser.id) } },
   });
@@ -1705,16 +1411,15 @@ function connectMainPresenceChannel() {
         }
         mainPresenceSubscribed = true;
         if (activeRoomId === DEFAULT_CHAT_ROOM_ID) typingPresenceSubscribed = true;
-        wowPresenceTracked = false;
-        void refreshWowGamePresence(true);
-        ensureWowGamePresencePolling();
+        mainPresenceTracked = false;
+        void trackChatPresence(mainPresenceChannel);
         updateOnlineUsers();
         logChat("Realtime-подписка на присутствие главного чата установлена.");
       }
       if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
         mainPresenceSubscribed = false;
         if (activeRoomId === DEFAULT_CHAT_ROOM_ID) typingPresenceSubscribed = false;
-        wowPresenceTracked = false;
+        mainPresenceTracked = false;
         updateOnlineUsers();
         if (!mainPresenceReconnectTimer) {
           mainPresenceReconnectTimer = window.setTimeout(() => {
@@ -1722,17 +1427,70 @@ function connectMainPresenceChannel() {
             if (mainPresenceSubscribed) return;
             mainPresenceInitialized = false;
             mainPresenceInitialEnterUserId = null;
-            suppressInitialMainPresenceEnter = false;
             mainPresenceUsers.clear();
             const currentUserId = String(currentUser?.id || "");
             if (currentUserId) recentMainPresenceEvents.delete(`${currentUserId}:enter`);
-          }, PRESENCE_RECONNECT_GRACE_MS);
+          }, PRESENCE_OFFLINE_GRACE_MS);
         }
         logChat(`Ошибка Realtime-канала присутствия главного чата: ${status}.`);
       }
     });
 
   realtimeChannels.push(mainPresenceChannel);
+}
+
+function connectGamePresenceChannel() {
+  if (gamePresenceChannel) return;
+  const channel = client.channel("chat-global-game-presence", {
+    config: { presence: { key: String(currentUser.id) } },
+  });
+  gamePresenceChannel = channel;
+  channel
+    .on("presence", { event: "sync" }, updateOnlineUsers)
+    .subscribe((status) => {
+      if (gamePresenceChannel !== channel) return;
+      if (status === "SUBSCRIBED") {
+        gamePresenceSubscribed = true;
+        gamePresenceTracked = false;
+        void refreshWowGamePresence(true);
+        ensureWowGamePresencePolling();
+        updateOnlineUsers();
+        return;
+      }
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+        gamePresenceSubscribed = false;
+        gamePresenceTracked = false;
+        updateOnlineUsers();
+        logChat(`Ошибка Realtime-канала статуса игры: ${status}.`);
+      }
+    });
+
+  realtimeChannels.push(channel);
+}
+
+async function trackChatPresence(channel, roomId = null) {
+  try {
+    const status = await channel.track({
+      user_id: String(currentUser.id),
+      username: myNick,
+      client_id: presenceClientId,
+    });
+    const tracked = status === "ok";
+    if (roomId === null) {
+      mainPresenceTracked = tracked;
+    } else if (tracked) {
+      roomPresenceTrackedIds.add(roomId);
+    } else {
+      roomPresenceTrackedIds.delete(roomId);
+    }
+    if (!tracked) logChat(`Не удалось обновить присутствие чата: ${status}.`);
+    updateOnlineUsers();
+  } catch (error) {
+    if (roomId === null) mainPresenceTracked = false;
+    else roomPresenceTrackedIds.delete(roomId);
+    updateOnlineUsers();
+    logChat(`Не удалось обновить присутствие чата: ${error.message || error}`);
+  }
 }
 
 function handleMainPresenceSync() {
@@ -1756,9 +1514,7 @@ function handleMainPresenceSync() {
       && mainPresenceInitialEnterUserId !== currentUserId
     ) {
       mainPresenceInitialEnterUserId = currentUserId;
-      if (shouldAnnounceInitialMainPresenceEnter(currentUserId)) {
-        scheduleMainPresenceEvent("enter", currentUserId, currentUsers.get(currentUserId));
-      }
+      scheduleMainPresenceEvent("enter", currentUserId, currentUsers.get(currentUserId));
     }
     return;
   }
@@ -1774,19 +1530,11 @@ function handleMainPresenceSync() {
       pendingMainPresenceEvents.delete(userId);
       continue;
     }
-    if (!shouldAnnounceInitialMainPresenceEnter(userId)) continue;
     scheduleMainPresenceEvent("enter", userId, username);
   }
   for (const [userId, username] of previousUsers) {
     if (!currentUsers.has(userId)) scheduleMainPresenceEvent("leave", userId, username);
   }
-}
-
-function shouldAnnounceInitialMainPresenceEnter(userId) {
-  const shouldAnnounce = !suppressInitialMainPresenceEnter;
-  suppressInitialMainPresenceEnter = false;
-  sessionStorage.setItem(`${MAIN_PRESENCE_SESSION_KEY_PREFIX}${userId}`, "true");
-  return shouldAnnounce;
 }
 
 function getPresencePublisherId(presenceState) {
@@ -1871,10 +1619,7 @@ function connectTypingChannel() {
   if (activeRoomId === DEFAULT_CHAT_ROOM_ID) {
     typingChannel = mainPresenceChannel;
     typingPresenceSubscribed = mainPresenceSubscribed;
-    if (mainPresenceSubscribed) {
-      void refreshWowGamePresence(true);
-      updateOnlineUsers();
-    }
+    if (mainPresenceSubscribed) updateOnlineUsers();
     return;
   }
 
@@ -1928,8 +1673,7 @@ function connectRoomPresenceChannel(roomId) {
       if (status === "SUBSCRIBED") {
         roomPresenceSubscribedIds.add(roomId);
         if (activeRoomId === roomId) typingPresenceSubscribed = true;
-        void refreshWowGamePresence(true);
-        ensureWowGamePresencePolling();
+        void trackChatPresence(channel, roomId);
         updateOnlineUsers();
         logChat("Realtime-канал комнаты подключен.");
       }
@@ -1953,7 +1697,7 @@ async function pollLatestMessages() {
   try {
     let query = client
       .from("messages")
-      .select("*, reactions(*), author_name:author")
+      .select("*, reactions(*), author_name:author, author:profiles(avatar_url)")
       .eq("room_id", roomId)
       .order("created_at", { ascending: latestMessageTimestamp !== null })
       .limit(100);
@@ -2016,9 +1760,6 @@ async function pollLatestMessages() {
 }
 
 function upsertMessage(message) {
-  const pendingSubmission = findPendingSubmissionForMessage(message);
-  if (pendingSubmission && reconcilePendingSubmission(pendingSubmission, message)) return false;
-
   const existing = byId(`chat-message-${message.id}`);
   const wasNearLatest = isNearLatestPosition();
   const node = renderMessage(message);
@@ -2037,85 +1778,6 @@ function upsertMessage(message) {
   if (!existing && wasNearLatest) scrollToLatest();
   else updateChatScrollButton();
   return !existing;
-}
-
-function findPendingSubmissionForMessage(message) {
-  return [...pendingMessageSubmissions.values()].find((pending) =>
-    pending.roomId === String(message.room_id || DEFAULT_CHAT_ROOM_ID)
-    && pending.payload
-    && pending.payload === message.payload) || null;
-}
-
-function releasePendingMessageMedia(pending) {
-  for (const url of pending.localMediaUrls || []) URL.revokeObjectURL(url);
-  pending.localMediaUrls = [];
-  pending.localMedia = [];
-}
-
-function reconcilePendingSubmission(pending, message) {
-  if (pending.confirmedMessage && String(pending.confirmedMessage.id) === String(message.id)) {
-    pending.confirmedMessage = message;
-    return false;
-  }
-
-  pending.confirmedMessage = message;
-  ownReadMessageIds.delete(String(pending.optimisticId));
-  messageReadReceipts.delete(String(pending.optimisticId));
-  const oldNode = pending.optimisticNode;
-  const existingNode = byId(`chat-message-${message.id}`);
-  if (existingNode && existingNode !== oldNode) {
-    const wasNearLatest = pending.roomId === activeRoomId && isNearLatestPosition();
-    if (oldNode?.parentNode) {
-      messageSizeObserver?.unobserve(oldNode);
-      messageReadObserver?.unobserve(oldNode);
-      oldNode.remove();
-    }
-    pending.optimisticNode = existingNode;
-    observeMessageSize(existingNode);
-    releasePendingMessageMedia(pending);
-    if (pending.roomId === activeRoomId) {
-      if (!latestMessageTimestamp || new Date(message.created_at) > new Date(latestMessageTimestamp)) {
-        latestMessageTimestamp = message.created_at;
-      }
-      if (wasNearLatest) scrollToLatest();
-      else updateChatScrollButton();
-    } else {
-      const cachedView = roomViewCache.get(pending.roomId);
-      if (cachedView && (!cachedView.latestMessageTimestamp
-        || new Date(message.created_at) > new Date(cachedView.latestMessageTimestamp))) {
-        cachedView.latestMessageTimestamp = message.created_at;
-      }
-    }
-    return true;
-  }
-  if (!oldNode?.parentNode) {
-    releasePendingMessageMedia(pending);
-    return false;
-  }
-
-  const wasNearLatest = pending.roomId === activeRoomId && isNearLatestPosition();
-  const node = renderMessage(message);
-  messageSizeObserver?.unobserve(oldNode);
-  messageReadObserver?.unobserve(oldNode);
-  oldNode.replaceWith(node);
-  pending.optimisticNode = node;
-  observeMessageSize(node);
-  releasePendingMessageMedia(pending);
-
-  if (pending.roomId === activeRoomId) {
-    if (!latestMessageTimestamp || new Date(message.created_at) > new Date(latestMessageTimestamp)) {
-      latestMessageTimestamp = message.created_at;
-    }
-    if (wasNearLatest) scrollToLatest();
-    else updateChatScrollButton();
-  } else {
-    const cachedView = roomViewCache.get(pending.roomId);
-    if (cachedView && (!cachedView.latestMessageTimestamp
-      || new Date(message.created_at) > new Date(cachedView.latestMessageTimestamp))) {
-      cachedView.latestMessageTimestamp = message.created_at;
-    }
-  }
-  return true;
 }
 
 function decryptMessage(payload) {
@@ -2508,23 +2170,18 @@ function renderMessage(message) {
   const node = document.createElement("article");
   node.className = "chat-message";
   node.id = `chat-message-${message.id}`;
-  node.dataset.messageId = String(message.id);
   node.dataset.roomId = message.room_id || DEFAULT_CHAT_ROOM_ID;
   node.dataset.createdAt = message.created_at;
   node.dataset.dateKey = messageDateKey(message.created_at);
-  node.dataset.deliveryStatus = message.delivery_status || "sent";
-  const isPending = message.delivery_status === "sending";
 
   let authorName = message.author_name || message.author;
+  let authorAvatar = message.author?.avatar_url || avatarCache.get(authorName);
   if (authorName && typeof authorName === "object") authorName = authorName.username || "Участник";
   authorName = String(authorName || "Участник");
-  let authorAvatar = message.author?.avatar_url
-    || avatarCache.get(authorName.toLocaleLowerCase("ru-RU"));
   if (authorName.toLowerCase() === myNick.toLowerCase()) authorAvatar = currentUser?.avatar_url || authorAvatar;
   if (!authorAvatar) authorAvatar = makeAvatarUrl(authorName);
-  avatarCache.set(authorName.toLocaleLowerCase("ru-RU"), authorAvatar);
+  avatarCache.set(authorName, authorAvatar);
   const isOwn = authorName.toLowerCase() === myNick.toLowerCase();
-  node.dataset.authorName = authorName;
 
   let content;
   try {
@@ -2548,13 +2205,7 @@ function renderMessage(message) {
     node.append(text, time);
     return node;
   }
-  if (isOwn) {
-    node.classList.add("is-own");
-    ownReadMessageIds.add(String(message.id));
-    if (!messageReadReceipts.has(String(message.id))) {
-      messageReadReceipts.set(String(message.id), new Map());
-    }
-  }
+  if (isOwn) node.classList.add("is-own");
 
   const meta = document.createElement("div");
   meta.className = "chat-message-meta";
@@ -2604,15 +2255,11 @@ function renderMessage(message) {
     });
   }
 
-  const localMedia = Array.isArray(message.local_media) ? message.local_media : null;
-  const messageMedia = localMedia || content.media;
-  if (messageMedia.length) {
+  if (content.media.length) {
     const media = document.createElement("div");
     media.className = "chat-message-media";
-    for (const item of messageMedia) {
-      const url = localMedia
-        ? (typeof item.url === "string" && item.url.startsWith("blob:") ? item.url : null)
-        : safeMediaUrl(item);
+    for (const item of content.media) {
+      const url = safeMediaUrl(item);
       if (!url) continue;
       const link = document.createElement("a");
       link.href = url;
@@ -2621,7 +2268,7 @@ function renderMessage(message) {
       const image = document.createElement("img");
       image.src = url;
       image.loading = "lazy";
-      image.alt = localMedia ? String(item.name || "Изображение в сообщении") : "Изображение в сообщении";
+      image.alt = "Изображение в сообщении";
       image.addEventListener("load", () => {
         if (shouldStickToLatest) scrollToLatest();
       }, { once: true });
@@ -2648,28 +2295,18 @@ function renderMessage(message) {
 
   const actions = document.createElement("div");
   actions.className = "chat-message-actions";
-  if (!isPending) {
-    actions.append(messageActionButton("☺", "Реакция", (event) => showReactionPicker(event, message.id)));
-    actions.append(messageActionButton("↩", "Ответить", () => prepareReply(message, authorName, content.text)));
-    if (isOwn) {
-      actions.append(messageActionButton("✎", "Изменить", () => prepareEdit(message.id, content.text, content.media)));
-      actions.append(messageActionButton("×", "Удалить", () => deleteMessage(message)));
-    }
-    node.append(actions);
+  actions.append(messageActionButton("☺", "Реакция", (event) => showReactionPicker(event, message.id)));
+  actions.append(messageActionButton("↩", "Ответить", () => prepareReply(message, authorName, content.text)));
+  if (isOwn) {
+    actions.append(messageActionButton("✎", "Изменить", () => prepareEdit(message.id, content.text, content.media)));
+    actions.append(messageActionButton("×", "Удалить", () => deleteMessage(message)));
   }
+  node.append(actions);
 
   const reactions = document.createElement("div");
   reactions.className = "chat-reactions";
   renderReactions(reactions, message.id, message.reactions || []);
   node.append(reactions);
-  if (isOwn) {
-    const readStatus = document.createElement("span");
-    readStatus.className = "chat-message-read-status";
-    readStatus.dataset.messageId = String(message.id);
-    readStatus.dataset.deliveryStatus = node.dataset.deliveryStatus;
-    renderMessageReadStatus(readStatus);
-    node.append(readStatus);
-  }
   return node;
 }
 
@@ -3015,198 +2652,89 @@ function confirmChatAction(message, { title = "Подтверждение", conf
   });
 }
 
-function createPendingSubmission(text, roomId, replyId, files) {
-  const localMediaUrls = [];
-  const localMedia = files.map((file) => {
-    const url = URL.createObjectURL(file);
-    localMediaUrls.push(url);
-    return { url, name: file.name };
-  });
-  return {
-    payload: null,
-    roomId,
-    replyToId: replyId,
-    optimisticId: `pending-${crypto.randomUUID()}`,
-    optimisticCreatedAt: new Date().toISOString(),
-    optimisticPayload: CryptoJS.AES.encrypt(
-      JSON.stringify({ text, media: [] }),
-      masterKey,
-    ).toString(),
-    optimisticNode: null,
-    localMedia,
-    localMediaUrls,
-    uploadedMedia: [],
-    uploadedFileCount: 0,
-    insertAttempted: false,
-    confirmedMessage: null,
-  };
-}
-
-function appendPendingMessage(pending) {
-  const message = {
-    id: pending.optimisticId,
-    author: myNick,
-    author_name: myNick,
-    payload: pending.optimisticPayload,
-    room_id: pending.roomId,
-    created_at: pending.optimisticCreatedAt,
-    reply_to_id: pending.replyToId,
-    reactions: [],
-    local_media: pending.localMedia,
-    delivery_status: "sending",
-  };
-  const node = renderMessage(message);
-  pending.optimisticNode = node;
-  const lastMessage = messageList.querySelector(".chat-message:last-of-type");
-  appendMessageWithDate(messageList, message, node, lastMessage?.dataset.dateKey || null);
-  observeMessageSize(node);
-  shouldStickToLatest = true;
-  scrollToLatest();
-}
-
-function setPendingDeliveryStatus(pending, deliveryStatus) {
-  const node = pending.optimisticNode;
-  if (!node?.parentNode || pending.confirmedMessage) return;
-  node.dataset.deliveryStatus = deliveryStatus;
-  const status = node.querySelector(".chat-message-read-status");
-  if (!status) return;
-  status.dataset.deliveryStatus = deliveryStatus;
-  renderMessageReadStatus(status);
-}
-
 async function sendMessage() {
   const text = getComposerText().trim();
-  const files = selectedFiles.slice();
-  if ((!text && files.length === 0) || !currentUser || messageSendInFlight) return;
+  if ((!text && selectedFiles.length === 0) || !currentUser || messageSendInFlight) return;
 
   const isEditing = Boolean(editingId);
-  const editedMessageId = editingId;
   const roomId = activeRoomId;
-  const replyId = replyToId;
   const submissionSignature = JSON.stringify({
     roomId,
     text,
-    replyToId: replyId,
-    files: files.map((file) => [file.name, file.size, file.lastModified, file.type]),
+    replyToId,
+    files: selectedFiles.map((file) => [file.name, file.size, file.lastModified, file.type]),
   });
-  let pendingSubmission = isEditing ? null : pendingMessageSubmissions.get(submissionSignature);
+  const pendingSubmission = isEditing ? null : pendingMessageSubmissions.get(submissionSignature);
   const sendButton = byId("chat-send-button");
   const sendStartedAt = performance.now();
-  let sendSucceeded = false;
   messageSendInFlight = true;
   sendButton.disabled = true;
   logChat(isEditing ? "Сохранение изменений сообщения." : "Отправка сообщения.");
-
   try {
-    try {
-      if (!isEditing && !pendingSubmission && pendingMessageSubmissions.size >= 20) {
-        throw new Error("Сначала подтвердите или повторите отправку ожидающих сообщений.");
+    const media = editingId ? editingMedia.slice() : [];
+    if (!editingId && !pendingSubmission) {
+      for (const file of selectedFiles) {
+        const extension = file.name.split(".").pop().replace(/[^a-z0-9]/gi, "").slice(0, 8) || "img";
+        const path = `public/${Date.now()}_${crypto.randomUUID()}.${extension}`;
+        const { error: uploadError } = await client.storage.from("chat-media").upload(path, file);
+        if (uploadError) throw uploadError;
+        const { data } = client.storage.from("chat-media").getPublicUrl(path);
+        media.push({ url: data.publicUrl, ...(await imageSize(file)) });
       }
-      if (!isEditing && !pendingSubmission) {
-        pendingSubmission = createPendingSubmission(text, roomId, replyId, files);
-        pendingMessageSubmissions.set(submissionSignature, pendingSubmission);
-        appendPendingMessage(pendingSubmission);
-      } else if (pendingSubmission && !pendingSubmission.confirmedMessage) {
-        setPendingDeliveryStatus(pendingSubmission, "sending");
+    }
+
+    const encrypted = pendingSubmission?.payload || CryptoJS.AES.encrypt(
+      JSON.stringify({ text, media }),
+      masterKey,
+    ).toString();
+
+    if (editingId) {
+      const { error } = await client.from("messages")
+        .update({ payload: encrypted, is_edited: true })
+        .eq("id", editingId)
+        .eq("room_id", activeRoomId);
+      if (error) throw error;
+    } else {
+      if (pendingSubmission) {
+        const { data: existingMessage, error: lookupError } = await client.from("messages")
+          .select("id")
+          .eq("room_id", roomId)
+          .eq("author", myNick)
+          .eq("payload", encrypted)
+          .limit(1)
+          .maybeSingle();
+        if (lookupError) throw lookupError;
+        if (existingMessage) {
+          pendingMessageSubmissions.delete(submissionSignature);
+        }
       }
 
-      if (isEditing) {
-        const media = editingMedia.slice();
-        const encrypted = CryptoJS.AES.encrypt(
-          JSON.stringify({ text, media }),
-          masterKey,
-        ).toString();
-        const { error } = await client.from("messages")
-          .update({ payload: encrypted, is_edited: true })
-          .eq("id", editedMessageId)
-          .eq("room_id", roomId);
+      if (!pendingSubmission || pendingMessageSubmissions.has(submissionSignature)) {
+        pendingMessageSubmissions.set(submissionSignature, { payload: encrypted });
+        if (pendingMessageSubmissions.size > 20) {
+          pendingMessageSubmissions.delete(pendingMessageSubmissions.keys().next().value);
+        }
+        const { error } = await client.from("messages").insert({
+          author: myNick,
+          payload: encrypted,
+          reply_to_id: replyToId,
+          room_id: roomId,
+        });
         if (error) throw error;
-      } else {
-        if (!pendingSubmission.payload && !pendingSubmission.confirmedMessage) {
-          for (let index = pendingSubmission.uploadedFileCount; index < files.length; index += 1) {
-            const file = files[index];
-            const extension = file.name.split(".").pop().replace(/[^a-z0-9]/gi, "").slice(0, 8) || "img";
-            const path = `public/${Date.now()}_${crypto.randomUUID()}.${extension}`;
-            const { error: uploadError } = await client.storage.from("chat-media").upload(path, file);
-            if (uploadError) throw uploadError;
-            const { data } = client.storage.from("chat-media").getPublicUrl(path);
-            pendingSubmission.uploadedMedia.push({ url: data.publicUrl, ...(await imageSize(file)) });
-            pendingSubmission.uploadedFileCount += 1;
-          }
-          pendingSubmission.payload = CryptoJS.AES.encrypt(
-            JSON.stringify({ text, media: pendingSubmission.uploadedMedia }),
-            masterKey,
-          ).toString();
-        }
-
-        if (!pendingSubmission.confirmedMessage && pendingSubmission.insertAttempted) {
-          const { data: existingMessage, error: lookupError } = await client.from("messages")
-            .select("*, reactions(*), author_name:author")
-            .eq("room_id", roomId)
-            .eq("author", myNick)
-            .eq("payload", pendingSubmission.payload)
-            .limit(1)
-            .maybeSingle();
-          if (lookupError) throw lookupError;
-          if (existingMessage) {
-            const replaced = reconcilePendingSubmission(pendingSubmission, existingMessage);
-            if (!replaced && roomId === activeRoomId && !byId(`chat-message-${existingMessage.id}`)) {
-              upsertMessage(existingMessage);
-            }
-          }
-        }
-
-        if (!pendingSubmission.confirmedMessage) {
-          pendingSubmission.insertAttempted = true;
-          const { data: insertedMessage, error } = await client.from("messages")
-            .insert({
-              author: myNick,
-              payload: pendingSubmission.payload,
-              reply_to_id: pendingSubmission.replyToId,
-              room_id: pendingSubmission.roomId,
-            })
-            .select("*, reactions(*), author_name:author")
-            .single();
-          if (error) throw error;
-          if (insertedMessage) {
-            const replaced = reconcilePendingSubmission(pendingSubmission, insertedMessage);
-            if (!replaced && roomId === activeRoomId && !byId(`chat-message-${insertedMessage.id}`)) {
-              upsertMessage(insertedMessage);
-            }
-          }
-        }
-        if (!pendingSubmission.confirmedMessage) throw new Error("Не получено подтверждение публикации сообщения.");
-      }
-      sendSucceeded = true;
-    } catch (error) {
-      if (!isEditing && pendingSubmission?.confirmedMessage) {
-        sendSucceeded = true;
-      } else {
-        logChat(`Ошибка отправки сообщения через ${Math.round(performance.now() - sendStartedAt)} мс: ${error.message || error}`);
-        showChatNotice(error.message || "Не удалось отправить сообщение.");
-      }
-    }
-
-    if (sendSucceeded) {
-      if (!isEditing) {
         pendingMessageSubmissions.delete(submissionSignature);
-        releasePendingMessageMedia(pendingSubmission);
       }
-      const composerUnchanged = getComposerText().trim() === text
-        && replyToId === replyId
-        && editingId === editedMessageId
-        && selectedFiles.length === files.length
-        && selectedFiles.every((file, index) => file === files[index]);
-      if (composerUnchanged) {
-        setComposerText("");
-        selectedFiles.splice(0);
-        byId("chat-file-input").value = "";
-        byId("chat-attachment-previews").replaceChildren();
-        clearComposeMode();
-        resizeComposer();
-      }
-      logChat(`${isEditing ? "Сообщение изменено" : "Сообщение отправлено"} за ${Math.round(performance.now() - sendStartedAt)} мс.`);
     }
+
+    setComposerText("");
+    selectedFiles.splice(0);
+    byId("chat-file-input").value = "";
+    byId("chat-attachment-previews").replaceChildren();
+    clearComposeMode();
+    resizeComposer();
+    logChat(`${isEditing ? "Сообщение изменено" : "Сообщение отправлено"} за ${Math.round(performance.now() - sendStartedAt)} мс.`);
+  } catch (error) {
+    logChat(`Ошибка отправки сообщения через ${Math.round(performance.now() - sendStartedAt)} мс: ${error.message || error}`);
+    showChatNotice(error.message || "Не удалось отправить сообщение.");
   } finally {
     messageSendInFlight = false;
     sendButton.disabled = false;
@@ -3305,7 +2833,6 @@ function setupComposer() {
     }
     updateChatScrollButton();
     clearUnreadIfAtLatest();
-    if (!window.IntersectionObserver) scanVisibleMessagesForReads();
     if (!replyNavigationActive && messageList.scrollTop < 50) loadHistory(true);
   });
   chatScrollButton.addEventListener("click", () => {
@@ -3316,19 +2843,12 @@ function setupComposer() {
   document.querySelectorAll("[data-view]").forEach((button) => {
     button.addEventListener("click", () => {
       if (button.dataset.view === "chat-view") {
-        window.requestAnimationFrame(() => {
-          clearUnreadIfAtLatest();
-          scanVisibleMessagesForReads();
-        });
+        window.requestAnimationFrame(clearUnreadIfAtLatest);
       }
     });
   });
-  const refreshVisibleChatMessages = () => {
-    clearUnreadIfAtLatest();
-    scanVisibleMessagesForReads();
-  };
-  window.addEventListener("focus", refreshVisibleChatMessages);
-  document.addEventListener("visibilitychange", refreshVisibleChatMessages);
+  window.addEventListener("focus", clearUnreadIfAtLatest);
+  document.addEventListener("visibilitychange", clearUnreadIfAtLatest);
 
   const emojiMenu = byId("chat-emoji-menu");
   let composerPickerPromise = null;
@@ -3544,11 +3064,10 @@ function playMessageNotification(message) {
     // Messages from older clients may not contain the new event metadata.
   }
   if (content?.systemEvent) {
-    if (isOwnSystemEvent(message, content)) return;
+    if (content.systemEventUserId === String(currentUser?.id)) return;
     playRoomEventSound(content.systemEvent);
     return;
   }
-  if (isOwnMessage(message)) return;
   playNotification();
 }
 
@@ -3573,7 +3092,7 @@ function isIncomingSystemEvent(message) {
     const content = decryptMessage(message?.payload);
     return Boolean(
       content.systemEvent
-      && !isOwnSystemEvent(message, content)
+      && content.systemEventUserId !== String(currentUser?.id)
     );
   } catch {
     return false;
@@ -3587,20 +3106,7 @@ function isIncomingChatNotification(message) {
   } catch {
     // Fall back to the message author for legacy or unreadable messages.
   }
-  return !isOwnMessage(message);
-}
-
-function isOwnSystemEvent(message, content) {
-  const eventUserId = String(content?.systemEventUserId || "");
-  const currentUserId = String(currentUser?.id || "");
-  if (eventUserId && currentUserId) return eventUserId === currentUserId;
-  return isOwnMessage(message);
-}
-
-function isOwnMessage(message) {
-  const rawAuthor = message?.author_name || message?.author;
-  const authorName = typeof rawAuthor === "string" ? rawAuthor : rawAuthor?.username || "";
-  return Boolean(myNick && authorName.toLocaleLowerCase("ru-RU") === myNick.toLocaleLowerCase("ru-RU"));
+  return String(message?.author_name || message?.author || "") !== myNick;
 }
 
 function playRoomEventSound(eventType, ignoreMute = false) {
@@ -3668,7 +3174,7 @@ async function publishRoomEvent(roomId, eventType, username = myNick, userId = c
       author: myNick,
       payload,
       room_id: roomId,
-    }).select("*, reactions(*), author_name:author").single();
+    }).select("*, reactions(*), author_name:author, author:profiles(avatar_url)").single();
     if (error) throw error;
     if (activeRoomId === roomId) upsertMessage(data);
     return true;
@@ -3991,26 +3497,6 @@ async function deleteAccount() {
 }
 
 async function logout(exitApp = false) {
-  if (currentUser) {
-    const userId = String(currentUser.id);
-    const presenceState = mainPresenceChannel?.presenceState?.() || {};
-    const userHasAnotherOnlineClient = Object.entries(presenceState).some(([presenceKey, presences]) =>
-      Array.isArray(presences) && presences.some((presence) =>
-        String(presence?.user_id || presenceKey) === userId
-        && presence?.client_id !== presenceClientId));
-    if (!userHasAnotherOnlineClient) {
-      try {
-        const { error } = await client
-          .from("profiles")
-          .update({ last_online_at: new Date().toISOString() })
-          .eq("id", currentUser.id);
-        if (error) logChat(`Не удалось сохранить время последнего выхода из чата: ${error.message || error}`);
-      } catch (error) {
-        logChat(`Не удалось сохранить время последнего выхода из чата: ${error.message || error}`);
-      }
-    }
-  }
-  clearMessageReadState();
   if (
     currentUser
     && getPresencePublisherId(mainPresenceChannel?.presenceState?.() || {}) === presenceClientId
@@ -4027,7 +3513,11 @@ async function logout(exitApp = false) {
   realtimeChannels = [];
   typingChannel = null;
   mainPresenceChannel = null;
+  gamePresenceChannel = null;
   mainPresenceSubscribed = false;
+  mainPresenceTracked = false;
+  gamePresenceSubscribed = false;
+  gamePresenceTracked = false;
   mainPresenceInitialized = false;
   mainPresenceUsers.clear();
   recentMainPresenceEvents.clear();
@@ -4036,9 +3526,6 @@ async function logout(exitApp = false) {
   roomPresenceSubscribedIds.clear();
   roomPresenceTrackedIds.clear();
   roomViewCache.clear();
-  if (currentUser) {
-    sessionStorage.removeItem(`${MAIN_PRESENCE_SESSION_KEY_PREFIX}${currentUser.id}`);
-  }
   if (!exitApp) localStorage.removeItem(CHAT_SESSION_KEY);
   if (exitApp) {
     const invoke = window.__TAURI__?.core?.invoke;
