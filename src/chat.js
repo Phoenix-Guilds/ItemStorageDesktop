@@ -12,6 +12,7 @@ import {
 
 const SOUND_SETTINGS_KEY = "chat_sound_settings";
 const WOW_STATUS_ENABLED_KEY = "chat_wow_status_enabled";
+const CHAT_PRESENCE_SESSION_KEY = "chat_presence_webview_session";
 const DEFAULT_CHAT_ROOM_ID = "general";
 const PRESENCE_OFFLINE_GRACE_MS = 5000;
 const SOUND_DB_NAME = "item-storage-chat-sounds";
@@ -1042,9 +1043,13 @@ async function switchChatRoom(roomId) {
 }
 
 async function enterChat(restoredSession = false) {
+  const currentUserId = String(currentUser?.id || "");
   restoredSessionPresenceEnterSuppressionUserId = restoredSession
-    ? String(currentUser?.id || "")
+    && currentUserId
+    && sessionStorage.getItem(CHAT_PRESENCE_SESSION_KEY) === currentUserId
+    ? currentUserId
     : null;
+  if (currentUserId) sessionStorage.setItem(CHAT_PRESENCE_SESSION_KEY, currentUserId);
   authGate.hidden = true;
   messageList.hidden = false;
   historyPanel.classList.add("is-ready");
@@ -3592,7 +3597,10 @@ async function logout(exitApp = false) {
   roomPresenceSubscribedIds.clear();
   roomPresenceTrackedIds.clear();
   roomViewCache.clear();
-  if (!exitApp) localStorage.removeItem(CHAT_SESSION_KEY);
+  if (!exitApp) {
+    localStorage.removeItem(CHAT_SESSION_KEY);
+    sessionStorage.removeItem(CHAT_PRESENCE_SESSION_KEY);
+  }
   if (exitApp) {
     const invoke = window.__TAURI__?.core?.invoke;
     if (invoke) await invoke("exit_app");
