@@ -38,6 +38,7 @@ jobs:
           # Маска подхватит MSI файл из папки билда
           files: |
             src-tauri/target/release/bundle/msi/*.msi
+          overwrite_files: true
           body_path: CHANGELOG.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -129,6 +129,7 @@ let mainPresenceTracked = false;
 let mainPresenceInitialized = false;
 let mainPresenceInitialEnterUserId = null;
 let mainPresenceEnterHandledUserId = null;
+let restoredSessionPresenceEnterSuppressionUserId = null;
 let mainPresenceReconnectTimer = null;
 let mainPresenceUsers = new Map();
 let pendingMainPresenceEvents = new Map();
@@ -804,7 +805,7 @@ async function restoreSession() {
     myNick = profile.username;
     saveSession();
     logChat("Сохраненная сессия подтверждена.");
-    await enterChat();
+    await enterChat(true);
   } catch (error) {
     logChat(`Не удалось восстановить сессию: ${error.message || error}`);
     console.warn("Не удалось восстановить сессию чата:", error);
@@ -1040,7 +1041,10 @@ async function switchChatRoom(roomId) {
   scrollToLatest();
 }
 
-async function enterChat() {
+async function enterChat(restoredSession = false) {
+  restoredSessionPresenceEnterSuppressionUserId = restoredSession
+    ? String(currentUser?.id || "")
+    : null;
   authGate.hidden = true;
   messageList.hidden = false;
   historyPanel.classList.add("is-ready");
@@ -1550,7 +1554,10 @@ function handleMainPresenceSync() {
       && mainPresenceInitialEnterUserId !== currentUserId
     ) {
       mainPresenceInitialEnterUserId = currentUserId;
-      if (shouldAnnounceInitialMainPresenceEnter(currentUserId)) {
+      if (
+        !consumeRestoredSessionPresenceEnterSuppression(currentUserId)
+        && shouldAnnounceInitialMainPresenceEnter(currentUserId)
+      ) {
         scheduleMainPresenceEvent("enter", currentUserId, currentUsers.get(currentUserId));
       }
     }
@@ -1566,8 +1573,10 @@ function handleMainPresenceSync() {
     if (pendingEvent?.eventType === "leave") {
       window.clearTimeout(pendingEvent.timer);
       pendingMainPresenceEvents.delete(userId);
+      consumeRestoredSessionPresenceEnterSuppression(userId);
       continue;
     }
+    if (consumeRestoredSessionPresenceEnterSuppression(userId)) continue;
     if (shouldAnnounceInitialMainPresenceEnter(userId)) {
       scheduleMainPresenceEvent("enter", userId, username);
     }
@@ -1580,6 +1589,13 @@ function handleMainPresenceSync() {
 function shouldAnnounceInitialMainPresenceEnter(userId) {
   if (mainPresenceEnterHandledUserId === userId) return false;
   mainPresenceEnterHandledUserId = userId;
+  return true;
+}
+
+function consumeRestoredSessionPresenceEnterSuppression(userId) {
+  if (restoredSessionPresenceEnterSuppressionUserId !== userId) return false;
+  restoredSessionPresenceEnterSuppressionUserId = null;
+  shouldAnnounceInitialMainPresenceEnter(userId);
   return true;
 }
 
@@ -3568,6 +3584,7 @@ async function logout(exitApp = false) {
   gamePresenceTracked = false;
   mainPresenceInitialized = false;
   mainPresenceEnterHandledUserId = null;
+  restoredSessionPresenceEnterSuppressionUserId = null;
   mainPresenceUsers.clear();
   recentMainPresenceEvents.clear();
   typingPresenceSubscribed = false;
