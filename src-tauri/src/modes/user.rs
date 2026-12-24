@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
-use crate::log_to_window; // Добавили импорт для логов
-use crate::sync::{perform_sync, CloudRetryStatus};
+use crate::log_github_event as log_to_window;
+use crate::sync::{perform_sync, CloudRetryStatus, RESUME_NETWORK_GRACE_PERIOD};
 use std::path::Path;
 use std::time::{Duration as StdDuration, SystemTime};
 use tauri::Runtime;
@@ -27,9 +27,10 @@ pub async fn run_user_loop<R: Runtime>(handle: tauri::AppHandle<R>, db_path: &Pa
         if resumed_after_sleep {
             log_to_window(
                 &handle,
-                "[RESUME] Возобновление после паузы; проверяю GitHub и локальную базу..."
+                "[RESUME] Возобновление после паузы; жду восстановления сети перед проверкой GitHub..."
                     .to_string(),
             );
+            sleep(RESUME_NETWORK_GRACE_PERIOD).await;
         }
 
         if !resumed_after_sleep
@@ -65,7 +66,7 @@ pub async fn run_user_loop<R: Runtime>(handle: tauri::AppHandle<R>, db_path: &Pa
                 Err(e) => {
                     cloud_status.record_failure(&handle, e.as_ref());
                     retrying = true;
-                    sleep(Duration::from_secs(60)).await;
+                    sleep(cloud_status.retry_delay()).await;
                 }
             }
         }

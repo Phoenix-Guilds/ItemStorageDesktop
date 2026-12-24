@@ -128,6 +128,7 @@ let mainPresenceSubscribed = false;
 let mainPresenceTracked = false;
 let mainPresenceInitialized = false;
 let mainPresenceInitialEnterUserId = null;
+let mainPresenceEnterHandledUserId = null;
 let mainPresenceReconnectTimer = null;
 let mainPresenceUsers = new Map();
 let pendingMainPresenceEvents = new Map();
@@ -360,7 +361,21 @@ async function loadChatUsers() {
     chatUsersLoadError = true;
     logChat(`Не удалось загрузить список пользователей: ${error.message || error}`);
   }
+  refreshMessageAvatars();
   renderChatUsers();
+}
+
+function refreshMessageAvatars() {
+  for (const message of messageList.querySelectorAll(".chat-message")) {
+    const authorName = message.querySelector(".chat-message-author")?.textContent;
+    const avatar = message.querySelector(".chat-message-avatar");
+    if (!authorName || !avatar) continue;
+    const listedAuthor = chatUsers.find((user) =>
+      user.username.toLocaleLowerCase("ru-RU") === authorName.toLocaleLowerCase("ru-RU"));
+    const avatarUrl = safeMediaUrl(listedAuthor?.avatar_url) || makeAvatarUrl(authorName);
+    avatar.src = avatarUrl;
+    avatarCache.set(authorName, avatarUrl);
+  }
 }
 
 function updateOnlineUsers() {
@@ -781,6 +796,7 @@ async function restoreSession() {
       myNick = "";
       masterKey = "";
       currentUser = null;
+      mainPresenceEnterHandledUserId = null;
       setAuthError("Сессия завершена. Войдите в чат снова.");
       return;
     }
@@ -1157,7 +1173,7 @@ async function loadHistory(older = false) {
     if (!older) logChat("Загружаю последние сообщения.");
     let query = client
       .from("messages")
-      .select("*, reactions(*), author_name:author, author:profiles(avatar_url)")
+      .select("*, reactions(*), author_name:author")
       .eq("room_id", roomId)
       .order("created_at", { ascending: false })
       .limit(40);
@@ -1270,7 +1286,7 @@ function connectRealtime() {
       }
       const { data, error } = await client
         .from("messages")
-        .select("*, reactions(*), author_name:author, author:profiles(avatar_url)")
+        .select("*, reactions(*), author_name:author")
         .eq("id", change.new.id)
         .eq("room_id", eventRoomId)
         .single();
@@ -1327,6 +1343,24 @@ function connectRealtime() {
 
   const profilesChannel = client
     .channel("profiles_changes")
+    .on("postgres_changes", { event: "INSERT", schema: "public", table: "profiles" }, (change) => {
+      const insertedProfile = change.new;
+      if (!insertedProfile?.id) return;
+      const userId = String(insertedProfile.id);
+      const listedProfile = chatUsers.find((user) => String(user.id) === userId);
+      const profile = {
+        ...insertedProfile,
+        id: userId,
+        username: String(insertedProfile.username || "Участник"),
+      };
+      if (listedProfile) {
+        Object.assign(listedProfile, profile);
+      } else {
+        chatUsers.push(profile);
+      }
+      refreshMessageAvatars();
+      renderChatUsers();
+    })
     .on("postgres_changes", { event: "UPDATE", schema: "public", table: "profiles" }, (change) => {
       const updatedProfile = change.new;
       if (!updatedProfile?.id) return;
@@ -1338,6 +1372,7 @@ function connectRealtime() {
           guild_characters: updatedProfile.guild_characters,
         });
       }
+      refreshMessageAvatars();
       if (currentUser && String(currentUser.id) === String(updatedProfile.id)) {
         currentUser = { ...currentUser, ...updatedProfile };
         saveSession();
@@ -1427,6 +1462,7 @@ function connectMainPresenceChannel() {
             if (mainPresenceSubscribed) return;
             mainPresenceInitialized = false;
             mainPresenceInitialEnterUserId = null;
+            mainPresenceEnterHandledUserId = null;
             mainPresenceUsers.clear();
             const currentUserId = String(currentUser?.id || "");
             if (currentUserId) recentMainPresenceEvents.delete(`${currentUserId}:enter`);
@@ -1514,7 +1550,9 @@ function handleMainPresenceSync() {
       && mainPresenceInitialEnterUserId !== currentUserId
     ) {
       mainPresenceInitialEnterUserId = currentUserId;
-      scheduleMainPresenceEvent("enter", currentUserId, currentUsers.get(currentUserId));
+      if (shouldAnnounceInitialMainPresenceEnter(currentUserId)) {
+        scheduleMainPresenceEvent("enter", currentUserId, currentUsers.get(currentUserId));
+      }
     }
     return;
   }
@@ -1530,11 +1568,19 @@ function handleMainPresenceSync() {
       pendingMainPresenceEvents.delete(userId);
       continue;
     }
-    scheduleMainPresenceEvent("enter", userId, username);
+    if (shouldAnnounceInitialMainPresenceEnter(userId)) {
+      scheduleMainPresenceEvent("enter", userId, username);
+    }
   }
   for (const [userId, username] of previousUsers) {
     if (!currentUsers.has(userId)) scheduleMainPresenceEvent("leave", userId, username);
   }
+}
+
+function shouldAnnounceInitialMainPresenceEnter(userId) {
+  if (mainPresenceEnterHandledUserId === userId) return false;
+  mainPresenceEnterHandledUserId = userId;
+  return true;
 }
 
 function getPresencePublisherId(presenceState) {
@@ -1697,7 +1743,7 @@ async function pollLatestMessages() {
   try {
     let query = client
       .from("messages")
-      .select("*, reactions(*), author_name:author, author:profiles(avatar_url)")
+      .select("*, reactions(*), author_name:author")
       .eq("room_id", roomId)
       .order("created_at", { ascending: latestMessageTimestamp !== null })
       .limit(100);
@@ -2175,9 +2221,11 @@ function renderMessage(message) {
   node.dataset.dateKey = messageDateKey(message.created_at);
 
   let authorName = message.author_name || message.author;
-  let authorAvatar = message.author?.avatar_url || avatarCache.get(authorName);
   if (authorName && typeof authorName === "object") authorName = authorName.username || "Участник";
   authorName = String(authorName || "Участник");
+  const listedAuthor = chatUsers.find((user) =>
+    user.username.toLocaleLowerCase("ru-RU") === authorName.toLocaleLowerCase("ru-RU"));
+  let authorAvatar = message.author?.avatar_url || listedAuthor?.avatar_url || avatarCache.get(authorName);
   if (authorName.toLowerCase() === myNick.toLowerCase()) authorAvatar = currentUser?.avatar_url || authorAvatar;
   if (!authorAvatar) authorAvatar = makeAvatarUrl(authorName);
   avatarCache.set(authorName, authorAvatar);
@@ -3174,7 +3222,7 @@ async function publishRoomEvent(roomId, eventType, username = myNick, userId = c
       author: myNick,
       payload,
       room_id: roomId,
-    }).select("*, reactions(*), author_name:author, author:profiles(avatar_url)").single();
+    }).select("*, reactions(*), author_name:author").single();
     if (error) throw error;
     if (activeRoomId === roomId) upsertMessage(data);
     return true;
@@ -3519,6 +3567,7 @@ async function logout(exitApp = false) {
   gamePresenceSubscribed = false;
   gamePresenceTracked = false;
   mainPresenceInitialized = false;
+  mainPresenceEnterHandledUserId = null;
   mainPresenceUsers.clear();
   recentMainPresenceEvents.clear();
   typingPresenceSubscribed = false;

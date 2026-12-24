@@ -1,9 +1,9 @@
 use crate::config::{is_admin_mode, is_valid_wow_path, AppConfig};
 use crate::github;
-use crate::log_to_window;
+use crate::log_github_event as log_to_window;
 use crate::modes::{admin, user}; // Импорт режимов
 use crate::scanner::CharacterExportData;
-use chrono::{Local, Utc};
+use chrono::{Local, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs;
@@ -13,6 +13,8 @@ use std::time::{Duration, SystemTime};
 use tauri::{Manager, Runtime};
 use tokio::sync::Notify;
 use tokio::time::sleep;
+
+pub const RESUME_NETWORK_GRACE_PERIOD: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct CloudRetryStatus {
@@ -51,6 +53,15 @@ impl CloudRetryStatus {
         self.warning_shown = false;
         recovered
     }
+
+    pub fn retry_delay(&self) -> Duration {
+        retry_delay_for_failures(self.consecutive_failures)
+    }
+}
+
+fn retry_delay_for_failures(failures: u8) -> Duration {
+    let exponent = failures.saturating_sub(1).min(4) as u32;
+    Duration::from_secs((60 * 2_u64.pow(exponent)).min(15 * 60))
 }
 
 fn get_local_file_time(path: &Path) -> u64 {
@@ -166,20 +177,39 @@ pub async fn perform_admin_sync<R: Runtime>(
                 .map(|content| content.contains("\r\n"))
                 .unwrap_or(false);
 
-        let remote_content =
-            github::download_from_github(&cfg.github_token, "ItemStorageDB.lua").await?;
+        let snapshot =
+            github::download_file_snapshot(&cfg.github_token, "ItemStorageDB.lua").await?;
         let updated_content = merge_database_with_updates(
-            &remote_content,
+            &snapshot.content,
             pending_updates,
             local_uses_crlf,
         )?;
+        if normalize_line_endings(&updated_content).trim_end()
+            == normalize_line_endings(&snapshot.content).trim_end()
+        {
+            let remote_content = if local_uses_crlf {
+                apply_line_endings(&snapshot.content, true)
+            } else {
+                snapshot.content
+            };
+            fs::write(db_path, remote_content)?;
+            pending_updates.clear();
+            return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+        }
         let msg = format!(
             "Warehouse auto-sync: {}",
             Local::now().format("%Y-%m-%d %H:%M:%S")
         );
 
-        github::upload_to_github(&cfg.github_token, &updated_content, "ItemStorageDB.lua", &msg)
-            .await?;
+        github::upload_to_github_snapshot(
+            &cfg.github_token,
+            &updated_content,
+            "ItemStorageDB.lua",
+            &msg,
+            &snapshot.file_sha,
+            &snapshot.branch_sha,
+        )
+        .await?;
         fs::write(db_path, &updated_content)?;
         pending_updates.clear();
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
@@ -211,7 +241,7 @@ fn merge_database_with_updates(
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let mut lines: Vec<String> = db_content.lines().map(|s| s.to_string()).collect();
     let mut updated = false;
-    let mut entry_ranges: Vec<(usize, usize, String)> = Vec::new();
+    let mut entry_ranges: Vec<(usize, usize, String, Option<chrono::DateTime<Utc>>)> = Vec::new();
     let mut depth = 0;
     let mut record_start: Option<usize> = None;
     let mut current_name: Option<String> = None;
@@ -249,7 +279,8 @@ fn merge_database_with_updates(
                     let name = current_name
                         .clone()
                         .unwrap_or_else(|| "unknown".to_string());
-                    entry_ranges.push((start, end, name));
+                    let record = lines[start..=end].join("\n");
+                    entry_ranges.push((start, end, name, parse_record_updated_at(&record)));
                     record_start = None;
                     current_name = None;
                 }
@@ -257,8 +288,11 @@ fn merge_database_with_updates(
         }
     }
 
-    for (start, end, name) in entry_ranges.iter().rev() {
+    for (start, end, name, remote_updated_at) in entry_ranges.iter().rev() {
         if let Some(update) = updates.get(name) {
+            if remote_updated_at.is_some_and(|timestamp| timestamp >= update.last_updated) {
+                continue;
+            }
             let replacement = build_record(update);
             let existing_record = lines[*start..=*end].join("\n");
             if normalize_record_for_compare(&existing_record)
@@ -276,11 +310,24 @@ fn merge_database_with_updates(
         .unwrap_or(lines.len() - 1);
 
     for (name, update) in updates {
-        if !entry_ranges.iter().any(|(_, _, existing)| existing == name) {
+        if !entry_ranges
+            .iter()
+            .any(|(_, _, existing, _)| existing == name)
+        {
             let record_text = build_record(update);
             lines.insert(insert_at, record_text);
             updated = true;
         }
+    }
+
+    fn parse_record_updated_at(record: &str) -> Option<chrono::DateTime<Utc>> {
+        let regex = Regex::new(r#"updated_at\s*=\s*"([^"]+)""#).ok()?;
+        let value = regex.captures(record)?.get(1)?.as_str();
+        let local_time = NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S").ok()?;
+        Local
+            .from_local_datetime(&local_time)
+            .earliest()
+            .map(|timestamp| timestamp.with_timezone(&Utc))
     }
 
     if updated {
@@ -421,7 +468,7 @@ pub async fn perform_sync<R: Runtime>(
             local_normalized = Some(normalize_line_endings(&local_content));
 
             if let Some(remote_content) =
-                github::download_raw_from_github(&cfg.github_token, "ItemStorageDB.lua").await?
+                github::download_public_raw_from_github("ItemStorageDB.lua").await?
             {
                 let remote_norm = normalize_line_endings(&remote_content);
                 remote_normalized = Some(remote_norm.clone());
@@ -438,7 +485,9 @@ pub async fn perform_sync<R: Runtime>(
 
     if is_initial && !cfg.first_run_sync_done {
         log_to_window(handle, "[SYNC] Первая синхронизация...".to_string());
-        let mut content = github::download_from_github(&cfg.github_token, "ItemStorageDB.lua").await?;
+        let mut content = github::download_public_raw_from_github("ItemStorageDB.lua")
+            .await?
+            .ok_or("Облачная база ItemStorageDB.lua не найдена на GitHub")?;
         if local_uses_crlf {
             content = apply_line_endings(&content, true);
         }
@@ -452,9 +501,16 @@ pub async fn perform_sync<R: Runtime>(
         return Ok(());
     }
 
-    let remote_time = github::get_remote_file_time(&cfg.github_token, "ItemStorageDB.lua")
-        .await
-        .unwrap_or(0);
+    let remote_time = match github::get_remote_file_time(&cfg.github_token, "ItemStorageDB.lua").await {
+        Ok(remote_time) => remote_time,
+        Err(error) => {
+            let message = format!(
+                "Не удалось определить время удалённой базы; синхронизация отменена: {error}"
+            );
+            log_to_window(handle, format!("[SYNC][WARN] {message}"));
+            return Err(message.into());
+        }
+    };
     let local_time = get_local_file_time(db_path);
 
     let time_diff = (local_time as i64 - remote_time as i64).abs();
@@ -465,8 +521,9 @@ pub async fn perform_sync<R: Runtime>(
                 handle,
                 "[SYNC] В облаке версия новее. Загрузка...".to_string(),
             );
-            let mut content =
-                github::download_from_github(&cfg.github_token, "ItemStorageDB.lua").await?;
+            let mut content = github::download_public_raw_from_github("ItemStorageDB.lua")
+                .await?
+                .ok_or("Облачная база ItemStorageDB.lua не найдена на GitHub")?;
             let remote_norm = normalize_line_endings(&content);
             if let Some(local_norm) = local_normalized.as_ref() {
                 if local_norm == &remote_norm {
@@ -493,7 +550,7 @@ pub async fn perform_sync<R: Runtime>(
                     same_content = true;
                 }
             } else if let Some(remote_content) =
-                github::download_raw_from_github(&cfg.github_token, "ItemStorageDB.lua").await?
+                github::download_public_raw_from_github("ItemStorageDB.lua").await?
             {
                 let remote_norm = normalize_line_endings(&remote_content);
                 if remote_norm == local_norm {
@@ -523,7 +580,7 @@ pub async fn perform_sync<R: Runtime>(
 
 pub fn start_sync_loop(handle: tauri::AppHandle, state_notifier: Arc<Notify>) {
     tauri::async_runtime::spawn(async move {
-        sleep(Duration::from_secs(2)).await;
+        sleep(RESUME_NETWORK_GRACE_PERIOD).await;
 
         loop {
             let mut cfg: AppConfig = confy::load("item-storage-manager", None).unwrap_or_default();

@@ -310,6 +310,17 @@ pub fn log_to_window<R: Runtime>(handle: &tauri::AppHandle<R>, msg: String) {
     let _ = handle.emit("log-event", format!("[{}] {}", timestamp, msg));
 }
 
+pub fn log_github_event<R: Runtime>(handle: &tauri::AppHandle<R>, msg: String) {
+    let message = if msg.starts_with("[GITHUB]") {
+        msg
+    } else if let Some(suffix) = msg.strip_prefix("[UPDATE_LINK]") {
+        format!("[UPDATE_LINK] [GITHUB]{suffix}")
+    } else {
+        format!("[GITHUB] {msg}")
+    };
+    log_to_window(handle, message);
+}
+
 #[derive(Default)]
 struct NetworkSettingsHints {
     proxy_sources: Vec<String>,

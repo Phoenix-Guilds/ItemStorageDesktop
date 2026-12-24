@@ -1,11 +1,14 @@
 use crate::config::AppConfig;
 use crate::github;
-use crate::log_to_window;
+use crate::log_github_event as log_to_window;
+use crate::sync::RESUME_NETWORK_GRACE_PERIOD;
 use semver::Version;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use tokio::time::sleep;
+
+const VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Default)]
 struct NotifiedVersions {
@@ -15,26 +18,34 @@ struct NotifiedVersions {
 
 pub fn start_version_monitor(handle: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
-        sleep(Duration::from_secs(3)).await;
+        sleep(RESUME_NETWORK_GRACE_PERIOD).await;
 
         let mut notified = NotifiedVersions::default();
         check_for_new_versions(&handle, &mut notified).await;
         let mut last_check_at = SystemTime::now();
-        let mut last_poll_at = last_check_at;
+        let mut last_monitor_tick = last_check_at;
 
         loop {
             sleep(Duration::from_secs(15)).await;
-            let now = SystemTime::now();
-            let time_since_poll = now.duration_since(last_poll_at).unwrap_or_default();
+            let mut now = SystemTime::now();
+            if now
+                .duration_since(last_monitor_tick)
+                .unwrap_or_default()
+                > Duration::from_secs(30)
+            {
+                log_to_window(
+                    &handle,
+                    "[RESUME] Возобновление после паузы; жду восстановления сети перед проверкой версий..."
+                        .to_string(),
+                );
+                sleep(RESUME_NETWORK_GRACE_PERIOD).await;
+                now = SystemTime::now();
+            }
+            last_monitor_tick = now;
             let time_since_check = now.duration_since(last_check_at).unwrap_or_default();
-            last_poll_at = now;
-
-            let resumed_after_sleep = time_since_poll > Duration::from_secs(30);
-            let hourly_check_due = time_since_check >= Duration::from_secs(60 * 60);
-            if resumed_after_sleep || hourly_check_due {
+            if time_since_check >= VERSION_CHECK_INTERVAL {
                 check_for_new_versions(&handle, &mut notified).await;
                 last_check_at = SystemTime::now();
-                last_poll_at = last_check_at;
             }
         }
     });

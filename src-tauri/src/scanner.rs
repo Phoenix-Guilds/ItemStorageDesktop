@@ -1,5 +1,6 @@
 use chrono::{NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
@@ -11,20 +12,20 @@ pub struct CharacterInfo {
     pub last_logout: NaiveDateTime,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportedItem {
     pub item_link: String,
     pub item_name: String,
     pub item_count: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SectionExport {
     pub last_update: Option<chrono::DateTime<chrono::Utc>>,
     pub items: Vec<ExportedItem>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterExportData {
     pub character: String,
     pub realm: Option<String>,
